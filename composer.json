@@ -1,0 +1,66 @@
+{
+    "name": "reportedip/scanner-engine",
+    "description": "Host independent malware scanner engine for WordPress.",
+    "type": "library",
+    "license": "GPL-2.0-or-later",
+    "authors": [
+        {
+            "name": "Patrick Schlesinger",
+            "email": "1@reportedip.com"
+        }
+    ],
+    "minimum-stability": "stable",
+    "prefer-stable": true,
+    "require": {
+        "php": ">=8.1"
+    },
+    "require-dev": {
+        "brain/monkey": "^2.6",
+        "dealerdirect/phpcodesniffer-composer-installer": "^1.2",
+        "php-parallel-lint/php-parallel-lint": "^1.4",
+        "php-stubs/wordpress-stubs": "^6.9",
+        "phpcompatibility/phpcompatibility-wp": "^2.1",
+        "phpstan/phpstan": "^2.1",
+        "phpunit/phpunit": "^9.6",
+        "szepeviktor/phpstan-wordpress": "^2.0",
+        "wp-cli/i18n-command": "^2.6",
+        "wp-cli/wp-cli": "^2.10",
+        "wp-coding-standards/wpcs": "^3.0",
+        "yoast/phpunit-polyfills": "^2.0"
+    },
+    "autoload": {
+        "psr-4": {
+            "ReportedIP\\Scanner\\Engine\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "ReportedIP\\Scanner\\Engine\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "allow-plugins": {
+            "dealerdirect/phpcodesniffer-composer-installer": true
+        },
+        "sort-packages": true,
+        "platform": {
+            "php": "8.1"
+        }
+    },
+    "extra": {
+        "version": "1.0.0"
+    },
+    "scripts": {
+        "test": "phpunit",
+        "lint": "phpcs",
+        "lint:fix": "phpcbf",
+        "signatures:lint": "php bin/signatures.php lint",
+        "analyse": "phpstan analyse --memory-limit=1G",
+        "make-pot": "wp i18n make-pot src languages/reportedip-malware-scanner.pot --domain=reportedip-malware-scanner --package-name=\"ReportedIP Scanner Engine\" --exclude=vendor,tests",
+        "i18n:build": [
+            "wp i18n make-mo languages/ languages/",
+            "wp i18n make-php languages/ languages/"
+        ],
+        "i18n:check": "phpunit --filter \"CatalogCompleteTest|NoGermanSourceTest|TranslatableStringsTest|PotCoversSourceTest\""
+    }
+}

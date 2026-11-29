@@ -1,0 +1,33 @@
+includes:
+    - vendor/szepeviktor/phpstan-wordpress/extension.neon
+
+parameters:
+    level: 5
+
+    # Result cache outside the package folder, shared by all packages.
+    tmpDir: ../.phpstan-cache
+
+    paths:
+        - src
+
+    excludePaths:
+        - vendor/
+
+    # Defines ABSPATH and WP_CONTENT_DIR for the static scan.
+    bootstrapFiles:
+        - tests/phpstan-bootstrap.php
+
+    # WP-CLI loads its helper functions itself; composer only autoloads its classes.
+    scanFiles:
+        - vendor/wp-cli/wp-cli/php/utils.php
+
+    checkDynamicProperties: false
+
+    # Hook and filter return values are not enforceable through PHPDoc.
+    treatPhpDocTypesAsCertain: false
+
+    ignoreErrors:
+        - '#Variable \$wpdb might not be defined#'
+        - '#Parameter \#1 .+ of function call_user_func#'
+
+    reportUnmatchedIgnoredErrors: false

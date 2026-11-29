@@ -1,0 +1,879 @@
+<?php
+/**
+ * Tests for the ScanController (chunk scanning).
+ *
+ * @package    ReportedIP\Scanner
+ * @subpackage Tests\Unit
+ * @author     Patrick Schlesinger <1@reportedip.com>
+ * @copyright  2025-2026 Patrick Schlesinger
+ * @license    GPL-2.0-or-later https://www.gnu.org/licenses/gpl-2.0.html
+ * @link       https://github.com/reportedip/scanner-engine
+ * @since      1.0.0
+ */
+
+declare(strict_types=1);
+
+namespace ReportedIP\Scanner\Engine\Tests\Unit;
+
+use Brain\Monkey\Filters;
+use Brain\Monkey\Functions;
+use ReportedIP\Scanner\Engine\Runtime;
+use ReportedIP\Scanner\Engine\ScanController;
+use ReportedIP\Scanner\Engine\ScanState;
+use ReportedIP\Scanner\Engine\Scanner\FileEnumerator;
+use ReportedIP\Scanner\Engine\Storage\GuardedJson;
+use ReportedIP\Scanner\Engine\Storage\ResultStore;
+use ReportedIP\Scanner\Engine\Tests\Support\FakeHost;
+use ReportedIP\Scanner\Engine\Tests\Support\FakeVerifier;
+use ReportedIP\Scanner\Engine\Tests\TestCase;
+
+/**
+ * Tests for the ScanController (chunk scanning).
+ *
+ * Covers the resume at the cursor, the chunk chaining through wp_schedule_single_event, scan_id ownership, finalization
+ * (state cleanup) and stale finalization (status=timeout).
+ */
+final class ScanControllerTest extends TestCase {
+
+	/** @var string */
+	private $tmpDir;
+
+	/** @var string */
+	private $filesDir;
+
+	/** @var array<int, string> Plugin folders created below ABSPATH. */
+	private $abspathDirs = array();
+
+	protected function setUp(): void {
+		parent::setUp();
+
+		$this->tmpDir   = sys_get_temp_dir() . '/cmsadmins-scanctrl-' . uniqid( '', true );
+		$this->filesDir = $this->tmpDir . '/files';
+		mkdir( $this->filesDir, 0777, true );
+
+		Functions\when( 'wp_mkdir_p' )->alias(
+			static function ( $dir ) {
+				return is_dir( $dir ) || mkdir( $dir, 0777, true );
+			}
+		);
+		Functions\when( 'get_option' )->justReturn( array() );
+		Functions\when( 'update_option' )->justReturn( true );
+		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'set_transient' )->justReturn( true );
+		Functions\when( 'delete_transient' )->justReturn( true );
+		Functions\when( 'wp_next_scheduled' )->justReturn( false );
+		Functions\when( 'wp_clear_scheduled_hook' )->justReturn( 0 );
+		/**
+		 * Deliberately do NOT stub wp_schedule_single_event here: catch-all stubs would shadow the specific expectations of
+		 * individual tests.
+		 */
+		Functions\when( 'current_time' )->justReturn( '2026-07-17 12:00:00' );
+	}
+
+	protected function tearDown(): void {
+		$this->removeDir( $this->tmpDir );
+		foreach ( $this->abspathDirs as $dir ) {
+			$this->removeDir( $dir );
+		}
+		parent::tearDown();
+	}
+
+	private function removeDir( string $dir ): void {
+		if ( ! is_dir( $dir ) ) {
+			return;
+		}
+		$items = scandir( $dir );
+		if ( is_array( $items ) ) {
+			foreach ( $items as $item ) {
+				if ( $item === '.' || $item === '..' ) {
+					continue;
+				}
+				$path = $dir . '/' . $item;
+				if ( is_dir( $path ) ) {
+					$this->removeDir( $path );
+				} else {
+					@unlink( $path );
+				}
+			}
+		}
+		@rmdir( $dir );
+	}
+
+	private function scanState(): ScanState {
+		return new ScanState( new ResultStore( $this->tmpDir . '/state' ) );
+	}
+
+	/**
+	 * @return object Engine fake that records scans and persistence.
+	 */
+	private function fakeEngine(): object {
+		return new class() {
+			/** @var array<int, string> */
+			public $scanned = array();
+
+			/** @var array<string, mixed>|null */
+			public $persisted = null;
+
+			/** @return array<string, mixed> */
+			public function scan_single_file( string $file, array $options = array() ): array {
+				$this->scanned[] = $file;
+				return array(
+					'file'          => basename( $file ),
+					'size'          => 10,
+					'modified'      => '2026-07-17 10:00:00',
+					'matches'       => array(),
+					'hash'          => md5( $file ),
+					'hash_verified' => false,
+					'hash_source'   => 'none',
+				);
+			}
+
+			/**
+			 * Records the persisted result.
+			 */
+			public function persist_scan_result( array $result ): void {
+				$this->persisted = $result;
+			}
+		};
+	}
+
+	/**
+	 * @return object DB scanner fake (empty categories, persistence recording).
+	 */
+	private function fakeDbScanner(): object {
+		return new class() {
+			/** @var array<string, mixed>|null */
+			public $persisted = null;
+
+			/** @return array<string, mixed> */
+			public function get_post_patterns(): array {
+				return array();
+			}
+
+			/** @return array<string, mixed> */
+			public function get_option_patterns(): array {
+				return array();
+			}
+
+			/**
+			 * Returns no admin findings.
+			 */
+			public function check_recent_admin_users( int $days = 30 ): array {
+				return array();
+			}
+
+			/**
+			 * Returns no cron findings.
+			 */
+			public function check_suspicious_crons(): array {
+				return array();
+			}
+
+			/**
+			 * Records the persisted result.
+			 */
+			public function persist_scan_result( array $result ): void {
+				$this->persisted = $result;
+			}
+		};
+	}
+
+	/**
+	 * @return object Whitelist manager fake without HTTP.
+	 */
+	private function fakeWhitelistManager(): object {
+		return new class() {
+			/** @var bool */
+			public $fetchingEnabled = true;
+
+			/**
+			 * Records the fetching switch.
+			 */
+			public function set_checksum_fetching( bool $enabled ): void {
+				$this->fetchingEnabled = $enabled;
+			}
+
+			/** @return array<int, string> */
+			public function get_pending_checksum_slugs(): array {
+				return array();
+			}
+
+			/**
+			 * Fetches nothing.
+			 */
+			public function fetch_checksums_for_slug( string $kind, string $slug ): bool {
+				return false;
+			}
+
+			/** @return array<string, mixed> */
+			public function get_hash_verification( string $path, string $hash ): array {
+				return array(
+					'verified' => false,
+					'source'   => 'none',
+				);
+			}
+		};
+	}
+
+	/**
+	 * Whitelist manager double that counts the checksum fetches and records how it was asked.
+	 *
+	 * @param array<string, bool> $verified Absolute paths whose checksum matches.
+	 * @return object
+	 */
+	private function countingWhitelistManager( array $verified = array() ): object {
+		return new class( $verified ) {
+			/** @var array<int, string> Fetched slug keys in call order. */
+			public $fetched = array();
+
+			/** @var array<string, bool> Slug keys whose fetch went unanswered. */
+			public $outages = array();
+
+			/** @var bool */
+			public $fetchingEnabled = true;
+
+			/** @var array<int, array{0: string, 1: bool}> Asked paths with the fetching switch at that moment. */
+			public $asked = array();
+
+			/** @var array<string, bool> */
+			private $verified;
+
+			/**
+			 * @param array<string, bool> $verified Absolute paths whose checksum matches.
+			 */
+			public function __construct( array $verified ) {
+				$this->verified = $verified;
+			}
+
+			/**
+			 * Records the fetching switch.
+			 */
+			public function set_checksum_fetching( bool $enabled ): void {
+				$this->fetchingEnabled = $enabled;
+			}
+
+			/** @return array<int, string> */
+			public function get_pending_checksum_slugs(): array {
+				return array();
+			}
+
+			/**
+			 * Counts the fetch; wordpress.org stays unreachable.
+			 */
+			public function fetch_checksums_for_slug( string $kind, string $slug ): bool {
+				$this->fetched[] = $kind . ':' . $slug;
+				return false;
+			}
+
+			/**
+			 * Whether the fetch of a slug went unanswered.
+			 */
+			public function has_checksum_outage( string $slugKey ): bool {
+				return isset( $this->outages[ $slugKey ] );
+			}
+
+			/** @return array<string, mixed> */
+			public function get_hash_verification( string $path, string $hash ): array {
+				$this->asked[] = array( $path, $this->fetchingEnabled );
+				return array(
+					'verified' => isset( $this->verified[ $path ] ),
+					'source'   => isset( $this->verified[ $path ] ) ? 'wp_plugin' : 'none',
+				);
+			}
+		};
+	}
+
+	/**
+	 * File state in the verifying phase: one critical signature finding per file, every slug still without checksums.
+	 *
+	 * @param ScanState          $scanState    State persistence.
+	 * @param string             $scanId       Scan ID.
+	 * @param array<string, int> $filesPerSlug Plugin slug => number of flagged files.
+	 * @return array<string, mixed>
+	 */
+	private function verifyingState( ScanState $scanState, string $scanId, array $filesPerSlug ): array {
+		$state          = $scanState->createFileState( $scanId, 'cron', array() );
+		$state['phase'] = 'verifying';
+
+		foreach ( $filesPerSlug as $slug => $count ) {
+			for ( $i = 0; $i < $count; $i++ ) {
+				$state['suspicious_files'][] = array(
+					'file'    => 'wp-content/plugins/' . $slug . '/file-' . $i . '.php',
+					'hash'    => md5( $slug . $i ),
+					'matches' => array(
+						array(
+							'type'     => 'php_eval',
+							'severity' => 'critical',
+						),
+					),
+				);
+			}
+			$state['checksum_slugs_pending'][] = 'plugin:' . $slug;
+		}
+
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+
+		return $state;
+	}
+
+	/**
+	 * @return array<int, string> Created test file paths.
+	 */
+	private function createScanFiles( int $count ): array {
+		$paths = array();
+		for ( $i = 0; $i < $count; $i++ ) {
+			$path = $this->filesDir . '/file-' . $i . '.php';
+			file_put_contents( $path, "<?php echo {$i};\n" );
+			$paths[] = $path;
+		}
+		return $paths;
+	}
+
+	/**
+	 * Chunk resumes at the cursor and schedules the next chunk.
+	 *
+	 * @return void
+	 */
+	public function test_chunk_resumes_at_the_cursor_and_schedules_the_next_chunk(): void {
+		/** Budget 0: guarantees exactly one file per chunk (minimum progress). */
+		Filters\expectApplied( 'reportedip_scanner_chunk_budget' )->andReturn( 0 );
+
+		Functions\expect( 'wp_schedule_single_event' )
+			->once()
+			->with( \Mockery::type( 'int' ), 'test_scan_chunk', array( 'scan_resume' ) )
+			->andReturn( true );
+
+		$scanState = $this->scanState();
+		$files     = $this->createScanFiles( 3 );
+
+		$state                  = $scanState->createFileState( 'scan_resume', 'cron', array( 'max_file_size' => 5 * 1024 * 1024 ) );
+		$state['phase']         = 'scanning';
+		$state['cursor']        = 1;
+		$state['scanned_files'] = 1;
+		$state['total_files']   = 3;
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+		$scanState->saveQueue( $files );
+
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState );
+
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_resume' );
+
+		/** Exactly the file at the cursor was scanned, the cursor advanced by 1. */
+		self::assertSame( array( $files[1] ), $engine->scanned );
+
+		$reloaded = $scanState->loadState( ScanState::KIND_FILE );
+		self::assertIsArray( $reloaded );
+		self::assertSame( 2, $reloaded['cursor'] );
+		self::assertSame( 2, $reloaded['scanned_files'] );
+		self::assertSame( 'scanning', $reloaded['phase'] );
+	}
+
+	/**
+	 * A chunk that dies schedules its successor before the work, and the fourth attempt after three dead ones closes the
+	 * scan as timeout instead of retrying every minute.
+	 *
+	 * @return void
+	 */
+	public function test_dead_chunks_keep_a_successor_and_end_as_timeout(): void {
+		$options = array();
+		Functions\when( 'get_option' )->alias(
+			static function ( string $name, $fallback = false ) use ( &$options ) {
+				return $options[ $name ] ?? $fallback;
+			}
+		);
+		Functions\when( 'update_option' )->alias(
+			static function ( string $name, $value ) use ( &$options ): bool {
+				$options[ $name ] = $value;
+				return true;
+			}
+		);
+		Functions\expect( 'wp_schedule_single_event' )
+			->times( 3 )
+			->with( \Mockery::type( 'int' ), 'test_scan_chunk', array( 'scan_dies' ) )
+			->andReturn( true );
+
+		$scanState      = $this->scanState();
+		$state          = $scanState->createFileState( 'scan_dies', 'cron', array() );
+		$state['phase'] = 'scanning';
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+		$scanState->saveQueue( $this->createScanFiles( 1 ) );
+
+		$engine     = new class() {
+			/** @var array<string, mixed>|null */
+			public $persisted = null;
+
+			/**
+			 * Dies like a request killed by the host.
+			 *
+			 * @return array<string, mixed>
+			 * @throws \RuntimeException Always.
+			 */
+			public function scan_single_file(): array {
+				throw new \RuntimeException( 'killed' );
+			}
+
+			/**
+			 * Records the persisted result.
+			 */
+			public function persist_scan_result( array $result ): void {
+				$this->persisted = $result;
+			}
+		};
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState );
+
+		for ( $attempt = 1; $attempt <= 3; $attempt++ ) {
+			try {
+				$controller->runChunk( ScanState::KIND_FILE, 'scan_dies' );
+				self::fail( 'the chunk should have died' );
+			} catch ( \RuntimeException $error ) {
+				self::assertSame( 'killed', $error->getMessage() );
+			}
+		}
+		self::assertNull( $engine->persisted );
+
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_dies' );
+
+		self::assertIsArray( $engine->persisted );
+		self::assertSame( 'timeout', $engine->persisted['status'] );
+		self::assertNull( $scanState->loadState( ScanState::KIND_FILE ) );
+	}
+
+	/**
+	 * Chunk refuses a foreign scan id.
+	 *
+	 * @return void
+	 */
+	public function test_chunk_refuses_a_foreign_scan_id(): void {
+		Functions\expect( 'wp_schedule_single_event' )->never();
+
+		$scanState = $this->scanState();
+		$files     = $this->createScanFiles( 1 );
+
+		$state          = $scanState->createFileState( 'scan_owner', 'cron', array() );
+		$state['phase'] = 'scanning';
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+		$scanState->saveQueue( $files );
+
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState );
+
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_fremd' );
+
+		self::assertSame( array(), $engine->scanned );
+
+		$reloaded = $scanState->loadState( ScanState::KIND_FILE );
+		self::assertIsArray( $reloaded );
+		self::assertSame( 0, $reloaded['cursor'] );
+	}
+
+	/**
+	 * Finalize deletes state and calls the callback.
+	 *
+	 * @return void
+	 */
+	public function test_finalize_deletes_state_and_calls_the_callback(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+		/** The successor planned before the last chunk would only run into a missing state. */
+		$cleared = array();
+		Functions\when( 'wp_clear_scheduled_hook' )->alias(
+			static function ( string $hook, array $args ) use ( &$cleared ): int {
+				$cleared[] = array( $hook, $args );
+				return 1;
+			}
+		);
+
+		$scanState = $this->scanState();
+
+		$state                   = $scanState->createFileState( 'scan_final', 'manual', array( 'sensitivity' => 'standard' ) );
+		$state['phase']          = 'finalizing';
+		$state['scanned_files']  = 7;
+		$state['total_files']    = 7;
+		$state['scan_paths']     = array( '/wp' );
+		$state['excluded_paths'] = array( '/vendor/' );
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState );
+
+		$callbackCalls = array();
+		$controller->setFinalizeCallback(
+			static function ( string $kind, array $result, string $trigger ) use ( &$callbackCalls ): void {
+				$callbackCalls[] = array( $kind, $result['status'], $trigger );
+			}
+		);
+
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_final' );
+
+		/** Persisted through the engine, state deleted, callback with trigger. */
+		self::assertIsArray( $engine->persisted );
+		self::assertSame( 'scan_final', $engine->persisted['scan_id'] );
+		self::assertSame( 'clean', $engine->persisted['status'] );
+		self::assertFalse( $engine->persisted['timed_out'] );
+		self::assertNull( $scanState->loadState( ScanState::KIND_FILE ) );
+		self::assertSame( array( array( 'file', 'clean', 'manual' ) ), $callbackCalls );
+		self::assertSame( array( array( 'test_scan_chunk', array( 'scan_final' ) ) ), $cleared );
+	}
+
+	/**
+	 * Stale finalize produces a timeout without callback.
+	 *
+	 * @return void
+	 */
+	public function test_stale_finalize_produces_a_timeout_without_callback(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+
+		$scanState = $this->scanState();
+
+		$state                  = $scanState->createFileState( 'scan_stale', 'cron', array() );
+		$state['phase']         = 'scanning';
+		$state['scanned_files'] = 3;
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+
+		/**
+		 * Age updated_at artificially (saveState would stamp it fresh otherwise). The store is guarded as .php (see
+		 * GuardedJson).
+		 */
+		$storage           = $this->tmpDir . '/state/file-scan-state.php';
+		$raw               = GuardedJson::decode( (string) file_get_contents( $storage ) );
+		$raw['updated_at'] = time() - ( 3 * HOUR_IN_SECONDS );
+		file_put_contents( $storage, (string) GuardedJson::encode( $raw ) );
+
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState );
+
+		$callbackCalls = 0;
+		$controller->setFinalizeCallback(
+			static function () use ( &$callbackCalls ): void {
+				$callbackCalls++;
+			}
+		);
+
+		self::assertTrue( $scanState->isStale( $scanState->loadState( ScanState::KIND_FILE ) ) );
+
+		$controller->finalizeStale( ScanState::KIND_FILE );
+
+		self::assertIsArray( $engine->persisted );
+		self::assertSame( 'timeout', $engine->persisted['status'] );
+		self::assertTrue( $engine->persisted['timed_out'] );
+		self::assertSame( 3, $engine->persisted['scanned_files'] );
+		self::assertNull( $scanState->loadState( ScanState::KIND_FILE ) );
+		self::assertSame( 0, $callbackCalls );
+	}
+
+	/**
+	 * The verifying phase of both scan kinds goes through the injected verifier.
+	 *
+	 * @return void
+	 */
+	public function test_verifying_phase_delegates_to_the_verifier(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+		$scanState = $this->scanState();
+		$verifier  = new FakeVerifier();
+
+		$state          = $scanState->createFileState( 'scan_verify', 'cron', array() );
+		$state['phase'] = 'verifying';
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState, null, $verifier );
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_verify' );
+
+		self::assertSame( array( 'lookupVerdicts', 'verifyFileFindings' ), $verifier->calls );
+		self::assertIsArray( $engine->persisted );
+
+		$state          = $scanState->createDbState( 'db_scan_verify', 'cron', array() );
+		$state['phase'] = 'verifying';
+		$scanState->saveState( ScanState::KIND_DB, $state );
+
+		$controller->runChunk( ScanState::KIND_DB, 'db_scan_verify' );
+
+		self::assertSame( array( 'lookupVerdicts', 'verifyFileFindings', 'verifyDbFindings' ), $verifier->calls );
+	}
+
+	/**
+	 * Twelve flagged packages need three verifying chunks of at most five fetches; each package is fetched once although
+	 * wordpress.org never answers, and the lazy checksum loader may not fetch on its own meanwhile.
+	 *
+	 * @return void
+	 */
+	public function test_verifying_phase_continues_until_all_slugs_are_fetched(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+
+		$prefix              = 'ctl' . substr( md5( uniqid( '', true ) ), 0, 8 ) . '-';
+		$this->abspathDirs[] = ABSPATH . 'wp-content/plugins/' . $prefix . '0';
+		$filesPerSlug        = array();
+		for ( $i = 0; $i < 12; $i++ ) {
+			$filesPerSlug[ $prefix . $i ] = 1;
+		}
+		mkdir( $this->abspathDirs[0], 0777, true );
+		file_put_contents( $this->abspathDirs[0] . '/file-0.php', "<?php\n" );
+
+		$scanState  = $this->scanState();
+		$whitelist  = $this->countingWhitelistManager();
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $whitelist, $scanState );
+		$this->verifyingState( $scanState, 'scan_twelve', $filesPerSlug );
+
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_twelve' );
+		self::assertCount( 5, $whitelist->fetched );
+		$state = $scanState->loadState( ScanState::KIND_FILE );
+		self::assertIsArray( $state );
+		self::assertSame( 'verifying', $state['phase'] );
+		self::assertCount( 7, $state['checksum_slugs_pending'] );
+
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_twelve' );
+		self::assertCount( 10, $whitelist->fetched );
+		self::assertNull( $engine->persisted );
+
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_twelve' );
+		self::assertCount( 12, $whitelist->fetched );
+		self::assertCount( 12, array_unique( $whitelist->fetched ) );
+		self::assertNull( $scanState->loadState( ScanState::KIND_FILE ) );
+		self::assertIsArray( $engine->persisted );
+		self::assertCount( 12, $engine->persisted['suspicious_files'] );
+		self::assertArrayNotHasKey( 'checksums_pending', $engine->persisted['verification'] );
+
+		self::assertSame( array( array( $this->abspathDirs[0] . '/file-0.php', false ) ), $whitelist->asked );
+		self::assertTrue( $whitelist->fetchingEnabled );
+	}
+
+	/**
+	 * Of 40 flagged packages the 30 with the most findings are fetched; the files of the other ten stay unverified, even
+	 * with a critical signature, and the result counts the packages left for the next scan.
+	 *
+	 * @return void
+	 */
+	public function test_verifying_phase_caps_slugs_and_marks_the_rest_unverified(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+
+		$filesPerSlug = array();
+		for ( $i = 0; $i < 40; $i++ ) {
+			$filesPerSlug[ sprintf( 'p%02d', $i ) ] = $i < 10 ? 1 : 2;
+		}
+
+		$scanState  = $this->scanState();
+		$whitelist  = $this->countingWhitelistManager();
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $whitelist, $scanState );
+		$this->verifyingState( $scanState, 'scan_forty', $filesPerSlug );
+
+		for ( $chunk = 0; $chunk < 20 && $scanState->loadState( ScanState::KIND_FILE ) !== null; $chunk++ ) {
+			$controller->runChunk( ScanState::KIND_FILE, 'scan_forty' );
+		}
+
+		self::assertIsArray( $engine->persisted );
+		self::assertCount( 30, $whitelist->fetched );
+		self::assertSame( array(), array_diff( $whitelist->fetched, array_map( static fn( int $i ): string => sprintf( 'plugin:p%02d', $i ), range( 10, 39 ) ) ) );
+		self::assertSame( 10, $engine->persisted['verification']['checksums_pending'] );
+
+		foreach ( $engine->persisted['suspicious_files'] as $file ) {
+			$slug = (int) substr( explode( '/', $file['file'] )[2], 1 );
+			if ( $slug < 10 ) {
+				self::assertSame( 'unverified', $file['verify_status'], $file['file'] );
+				self::assertSame( 'checksums_pending', $file['verify_reason'], $file['file'] );
+			} else {
+				self::assertSame( 'unknown', $file['verify_status'], $file['file'] );
+				self::assertArrayNotHasKey( 'verify_reason', $file );
+			}
+		}
+	}
+
+	/**
+	 * Core covers uploads, root and mu-plugins files, so it is fetched even when it ranks behind 35 plugins: an uploads
+	 * webshell keeps its signature verdict and only plugins fall under the cap.
+	 *
+	 * @return void
+	 */
+	public function test_core_is_fetched_outside_the_slug_cap(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+
+		$filesPerSlug = array();
+		for ( $i = 0; $i < 35; $i++ ) {
+			$filesPerSlug[ sprintf( 'p%02d', $i ) ] = 2;
+		}
+
+		$scanState  = $this->scanState();
+		$whitelist  = $this->countingWhitelistManager();
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $whitelist, $scanState );
+
+		$state                             = $this->verifyingState( $scanState, 'scan_core', $filesPerSlug );
+		$state['suspicious_files'][]       = array(
+			'file'    => 'wp-content/uploads/2026/11/cache.php',
+			'hash'    => md5( 'webshell' ),
+			'matches' => array(
+				array(
+					'type'     => 'php_eval',
+					'severity' => 'critical',
+				),
+			),
+		);
+		$state['checksum_slugs_pending'][] = 'core';
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+
+		for ( $chunk = 0; $chunk < 20 && $scanState->loadState( ScanState::KIND_FILE ) !== null; $chunk++ ) {
+			$controller->runChunk( ScanState::KIND_FILE, 'scan_core' );
+		}
+
+		self::assertIsArray( $engine->persisted );
+		self::assertContains( 'core:core', $whitelist->fetched );
+		self::assertCount( 31, $whitelist->fetched );
+		self::assertSame( 5, $engine->persisted['verification']['checksums_pending'] );
+
+		$uploads = array_values( array_filter( $engine->persisted['suspicious_files'], static fn( array $file ): bool => strpos( $file['file'], 'wp-content/uploads/' ) === 0 ) );
+		self::assertCount( 1, $uploads );
+		self::assertArrayNotHasKey( 'verify_reason', $uploads[0] );
+		self::assertSame( 'unknown', $uploads[0]['verify_status'] );
+	}
+
+	/**
+	 * wordpress.org does not answer for core: a strong hit in wp-includes waits unverified, the same hit in uploads or
+	 * in the root stays unknown and is mailed, because no checksum could have cleared it.
+	 *
+	 * @return void
+	 */
+	public function test_core_outage_leaves_only_core_paths_unverified(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+
+		$scanState          = $this->scanState();
+		$whitelist          = $this->countingWhitelistManager();
+		$whitelist->outages = array( 'core' => true );
+		$engine             = $this->fakeEngine();
+		$controller         = new ScanController( $engine, $this->fakeDbScanner(), $whitelist, $scanState );
+
+		$state                           = $scanState->createFileState( 'scan_outage', 'cron', array() );
+		$state['phase']                  = 'verifying';
+		$state['checksum_slugs_pending'] = array( 'core' );
+		foreach ( array( 'wp-includes/assets/script-loader-packages.php', 'wp-admin/includes/file.php', 'wp-content/uploads/2026/11/cache.php', 'shell.php', 'wp-content/mu-plugins/loader.php' ) as $path ) {
+			$state['suspicious_files'][] = array(
+				'file'    => $path,
+				'hash'    => md5( $path ),
+				'matches' => array(
+					array(
+						'type'     => 'php_eval',
+						'severity' => 'critical',
+					),
+				),
+			);
+		}
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_outage' );
+
+		self::assertIsArray( $engine->persisted );
+		self::assertSame(
+			array(
+				'wp-includes/assets/script-loader-packages.php' => 'unverified',
+				'wp-admin/includes/file.php'                    => 'unverified',
+				'wp-content/uploads/2026/11/cache.php'          => 'unknown',
+				'shell.php'                                     => 'unknown',
+				'wp-content/mu-plugins/loader.php'              => 'unknown',
+			),
+			array_column( $engine->persisted['suspicious_files'], 'verify_status', 'file' )
+		);
+		self::assertSame( 'infected', $engine->persisted['status'] );
+	}
+
+	/**
+	 * WP-CLI and wp-cron.php run with ABSPATH as working directory: a checksum match must still drop the finding.
+	 *
+	 * @return void
+	 */
+	public function test_checksum_match_drops_the_finding_when_cwd_is_abspath(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+
+		$slug                = 'cwd' . substr( md5( uniqid( '', true ) ), 0, 8 );
+		$this->abspathDirs[] = ABSPATH . 'wp-content/plugins/' . $slug;
+		mkdir( $this->abspathDirs[0], 0777, true );
+		file_put_contents( $this->abspathDirs[0] . '/file-0.php', "<?php\n" );
+
+		$scanState  = $this->scanState();
+		$whitelist  = $this->countingWhitelistManager( array( ABSPATH . 'wp-content/plugins/' . $slug . '/file-0.php' => true ) );
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $whitelist, $scanState );
+		$this->verifyingState( $scanState, 'scan_cwd', array( $slug => 1 ) );
+
+		$cwd = (string) getcwd();
+		chdir( ABSPATH );
+		try {
+			$controller->runChunk( ScanState::KIND_FILE, 'scan_cwd' );
+		} finally {
+			chdir( $cwd );
+		}
+
+		self::assertIsArray( $engine->persisted );
+		self::assertSame( array(), $engine->persisted['suspicious_files'] );
+	}
+
+	/**
+	 * Options the caller leaves out come from the host settings, options it passes win.
+	 *
+	 * @return void
+	 */
+	public function test_start_takes_scan_defaults_from_host_settings(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+		Runtime::setHost(
+			new FakeHost(
+				array(
+					'sensitivity'    => 'high',
+					'scan_uploads'   => false,
+					'excluded_paths' => array( '/cache/' ),
+				)
+			)
+		);
+		Functions\when( 'wp_generate_password' )->justReturn( 'abcd1234' );
+
+		$enumerator = $this->createMock( FileEnumerator::class );
+		$enumerator->method( 'get_default_scan_paths' )->willReturn( array() );
+		$enumerator->method( 'enumerate' )->willReturn(
+			array(
+				'files'          => array(),
+				'scan_paths'     => array(),
+				'excluded_paths' => array(),
+			)
+		);
+
+		$controller = new ScanController( $this->fakeEngine(), $this->fakeDbScanner(), $this->fakeWhitelistManager(), $this->scanState(), $enumerator );
+
+		$options = $controller->start( ScanState::KIND_FILE, 'manual' )['options'];
+		self::assertSame( 'high', $options['sensitivity'] );
+		self::assertFalse( $options['scan_uploads'] );
+		self::assertSame( array( '/cache/' ), $options['excluded_paths'] );
+
+		$options = $controller->start( ScanState::KIND_FILE, 'manual', array( 'sensitivity' => 'low' ) )['options'];
+		self::assertSame( 'low', $options['sensitivity'] );
+	}
+
+	/**
+	 * Db stale finalize produces a timeout.
+	 *
+	 * @return void
+	 */
+	public function test_db_stale_finalize_produces_a_timeout(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+
+		$scanState = $this->scanState();
+
+		$state                        = $scanState->createDbState( 'db_scan_stale', 'cron', array() );
+		$state['phase']               = 'options';
+		$state['categories']['posts'] = array(
+			array(
+				'type'     => 'post_injection',
+				'severity' => 'medium',
+			),
+		);
+		$scanState->saveState( ScanState::KIND_DB, $state );
+
+		$dbScanner  = $this->fakeDbScanner();
+		$controller = new ScanController( $this->fakeEngine(), $dbScanner, $this->fakeWhitelistManager(), $scanState );
+
+		$controller->finalizeStale( ScanState::KIND_DB );
+
+		self::assertIsArray( $dbScanner->persisted );
+		self::assertSame( 'timeout', $dbScanner->persisted['status'] );
+		self::assertTrue( $dbScanner->persisted['timeout'] );
+		self::assertSame( 1, $dbScanner->persisted['total_findings'] );
+		self::assertNull( $scanState->loadState( ScanState::KIND_DB ) );
+	}
+}
