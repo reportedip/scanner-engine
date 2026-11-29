@@ -1,0 +1,8 @@
+# Dev files stay out of the Composer dist (GitHub zipball) of the split repository.
+/.gitattributes export-ignore
+/.gitignore export-ignore
+/bin export-ignore
+/tests export-ignore
+/phpcs.xml export-ignore
+/phpstan.neon export-ignore
+/phpunit.xml export-ignore

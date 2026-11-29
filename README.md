@@ -94,7 +94,10 @@ mails sent from cron can name the command. The filter
 registration. `scan run` exits with 0 (no finding at or above `--fail-on`,
 default `high`), 1 (findings) or 2 (not started, the message names the command
 that solves it). `settings set` needs a host that implements
-`Contracts\SettingsWriterInterface`.
+`Contracts\SettingsWriterInterface`. `doctor` and `Diagnostics\Doctor::checks()`
+(for a status page) append the rows an add-on returns from the filter
+`reportedip_scanner_doctor_checks`. Lists and exports of the whitelists carry
+only what the operator approved, never entries of a whitelist feed.
 
 ### Optional collaborators
 

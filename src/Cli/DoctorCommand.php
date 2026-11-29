@@ -23,10 +23,11 @@ use ReportedIP\Scanner\Engine\Diagnostics\Doctor;
 final class DoctorCommand {
 
 	/**
-	 * Checks PHP, storage, wp.org, cron, the age of the last scan, the verifier and the open findings.
+	 * Checks PHP, storage, wp.org, cron, the age of the last scan, the verifier and the open findings, then the rows of
+	 * add-ons (with Scanner Pro the age of the rule feed).
 	 *
-	 * Every row names what it found and the next step. Exits with 2 when the storage directory is not writable, because no
-	 * scan can run then.
+	 * Every row names what it found and the next step. The cron row warns when a planned scanner event is due for more than
+	 * an hour. Exits with 2 when the storage directory is not writable, because no scan can run then.
 	 *
 	 * ## OPTIONS
 	 *

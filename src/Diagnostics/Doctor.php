@@ -25,9 +25,15 @@ use ReportedIP\Scanner\Engine\Verification\NullVerifier;
 
 /**
  * Each check returns a row with id, status (ok, warn or fail), what it found and the next step. Used by the doctor
- * command and by status pages of the hosts. id and status are machine keys; detail and next are translated.
+ * command and by status pages of the hosts. id and status are machine keys; detail and next are translated. Add-ons hand
+ * in rows of their own through the filter reportedip_scanner_doctor_checks.
  */
 final class Doctor {
+
+	/**
+	 * A planned event whose run is due for longer than this many seconds counts as overdue: WP-Cron does not run.
+	 */
+	private const OVERDUE_AFTER = HOUR_IN_SECONDS;
 
 	/**
 	 * Probe for the reachability of wp.org.
@@ -52,7 +58,7 @@ final class Doctor {
 	 * @return list<array{id: string, status: string, detail: string, next: string}>
 	 */
 	public static function checks( ScanController $controller, string $commandPrefix = '' ): array {
-		return array(
+		$rows = array(
 			self::php(),
 			self::storage(),
 			self::wporg(),
@@ -61,6 +67,41 @@ final class Doctor {
 			self::verifier( $controller ),
 			self::openFindings( $commandPrefix ),
 		);
+
+		$extra = apply_filters( 'reportedip_scanner_doctor_checks', array(), $commandPrefix );
+		foreach ( is_array( $extra ) ? $extra : array() as $row ) {
+			$row = is_array( $row ) ? self::addOnRow( $row ) : null;
+			if ( $row !== null && ! in_array( $row['id'], array_column( $rows, 'id' ), true ) ) {
+				$rows[] = $row;
+			}
+		}
+
+		return $rows;
+	}
+
+	/**
+	 * Row of a rule feed for an add-on that keeps one, in the texts of the engine catalog: ok, warn or fail as the add-on
+	 * rates it, how long ago the last successful update was, and the next step unless the row is ok.
+	 *
+	 * @since 1.0.1
+	 *
+	 * @param string   $status  ok, warn or fail.
+	 * @param int|null $age     Seconds since the last successful update, null when none is recorded.
+	 * @param bool     $hasData Whether the site holds feed data at all.
+	 * @param string   $next    Next step, for example the result of command().
+	 * @return array{id: string, status: string, detail: string, next: string}
+	 */
+	public static function feedRow( string $status, ?int $age, bool $hasData, string $next = '-' ): array {
+		if ( ! $hasData ) {
+			$detail = __( 'No rule feed data yet, scans wait until the first update has arrived', 'reportedip-malware-scanner' );
+		} elseif ( $age === null ) {
+			$detail = __( 'Rule feed data is present, but no successful update is recorded', 'reportedip-malware-scanner' );
+		} else {
+			/* translators: %s: time since the last successful update of the rule feed, for example 2 days */
+			$detail = sprintf( __( 'Rule feed last updated %s ago', 'reportedip-malware-scanner' ), human_time_diff( time() - $age, time() ) );
+		}
+
+		return self::row( 'feed', $status, $detail, $status === 'ok' ? '-' : $next );
 	}
 
 	/**
@@ -139,7 +180,8 @@ final class Doctor {
 	}
 
 	/**
-	 * Scheduled file and database scans; warns when either is missing.
+	 * Scheduled scanner events; warns when the file or the database scan is missing, or when a planned event (both scans,
+	 * the weekly overview, the feed sync of a host that plans one) is due for more than OVERDUE_AFTER.
 	 *
 	 * @param string $commandPrefix Command prefix.
 	 * @return array{id: string, status: string, detail: string, next: string}
@@ -147,21 +189,45 @@ final class Doctor {
 	private static function cron( string $commandPrefix ): array {
 		$planned = array();
 		$missing = array();
+		$overdue = array();
 		foreach ( array(
 			'scan'    => __( 'file scan', 'reportedip-malware-scanner' ),
 			'db_scan' => __( 'database scan', 'reportedip-malware-scanner' ),
+			'digest'  => '',
+			'feed'    => '',
 		) as $event => $label ) {
-			$next = wp_next_scheduled( Runtime::host()->hookName( $event ) );
+			$hook = Runtime::host()->hookName( $event );
+			$next = wp_next_scheduled( $hook );
 			if ( $next === false ) {
-				$missing[] = $label;
-			} else {
+				if ( $label !== '' ) {
+					$missing[] = $label;
+				}
+				continue;
+			}
+			if ( $label !== '' ) {
 				$planned[] = wp_date( 'Y-m-d H:i', (int) $next );
+			}
+			if ( (int) $next < time() - self::OVERDUE_AFTER ) {
+				$overdue[] = $hook . ' (' . human_time_diff( (int) $next, time() ) . ')';
 			}
 		}
 
+		$found = array();
 		if ( $missing !== array() ) {
 			/* translators: %s: the scans without a planned run, for example file scan, database scan */
-			return self::row( 'cron', 'warn', sprintf( __( 'Not scheduled: %s', 'reportedip-malware-scanner' ), implode( ', ', $missing ) ), self::command( $commandPrefix, 'scan schedule --frequency=weekly' ) );
+			$found[] = sprintf( __( 'Not scheduled: %s', 'reportedip-malware-scanner' ), implode( ', ', $missing ) );
+		}
+		if ( $overdue !== array() ) {
+			/* translators: %s: the overdue cron events, each with the time since it was due, for example reportedip_scanner_scan (24 days) */
+			$found[] = sprintf( __( 'Overdue: %s', 'reportedip-malware-scanner' ), implode( ', ', $overdue ) );
+		}
+		if ( $found !== array() ) {
+			return self::row(
+				'cron',
+				'warn',
+				implode( '; ', $found ),
+				$missing !== array() ? self::command( $commandPrefix, 'scan schedule --frequency=weekly' ) : __( 'WP-Cron did not run these events. Open the site once, or have the server run wp cron event run --due-now every five minutes.', 'reportedip-malware-scanner' )
+			);
 		}
 
 		/* translators: 1: date and time of the next file scan, 2: date and time of the next database scan */
@@ -263,6 +329,25 @@ final class Doctor {
 	}
 
 	/**
+	 * A row an add-on handed in, in the shape of the built-in rows; null when it lacks an ID or a detail or has an unknown
+	 * status. An ok row has nothing to do.
+	 *
+	 * @param array<mixed> $row Row of the filter.
+	 * @return array{id: string, status: string, detail: string, next: string}|null
+	 */
+	private static function addOnRow( array $row ): ?array {
+		$id     = $row['id'] ?? '';
+		$status = $row['status'] ?? '';
+		$detail = $row['detail'] ?? '';
+		$next   = $row['next'] ?? '-';
+		if ( ! is_string( $id ) || $id === '' || ! in_array( $status, array( 'ok', 'warn', 'fail' ), true ) || ! is_string( $detail ) || $detail === '' || ! is_string( $next ) ) {
+			return null;
+		}
+
+		return self::row( $id, $status, $detail, $status === 'ok' || $next === '' ? '-' : $next );
+	}
+
+	/**
 	 * Builds a result row.
 	 *
 	 * @param string $id     Check id.
@@ -281,13 +366,13 @@ final class Doctor {
 	}
 
 	/**
-	 * A command line with the host prefix.
+	 * A command line with the host prefix, as the next step of a row; an add-on builds the next step of its rows with it.
 	 *
 	 * @param string $commandPrefix Command prefix.
 	 * @param string $sub           Sub command with arguments.
 	 * @return string
 	 */
-	private static function command( string $commandPrefix, string $sub ): string {
+	public static function command( string $commandPrefix, string $sub ): string {
 		/* translators: %s: WP-CLI command, for example wp reportedip-scanner scan run */
 		return sprintf( __( 'Run: %s', 'reportedip-malware-scanner' ), trim( $commandPrefix . ' ' . $sub ) );
 	}

@@ -15,6 +15,7 @@ declare(strict_types=1);
 
 namespace ReportedIP\Scanner\Engine\Tests\Unit;
 
+use Brain\Monkey\Filters;
 use Brain\Monkey\Functions;
 use ReportedIP\Scanner\Engine\Diagnostics\Doctor;
 use ReportedIP\Scanner\Engine\Reporting\FindingsLedger;
@@ -154,5 +155,186 @@ final class DoctorChecksTest extends CliTestCase {
 		$by_id = array_column( $rows, null, 'id' );
 		self::assertSame( 'Run: wp my-scanner scan run', $by_id['last_scan']['next'] );
 		self::assertSame( 'Run: wp my-scanner scan schedule --frequency=weekly', $by_id['cron']['next'] );
+	}
+
+	/**
+	 * Plans the scanner events of the fake host (hook test_<event>) at the given times; human_time_diff() counts hours.
+	 *
+	 * @param array<string, int> $next Next run by hook.
+	 * @return void
+	 */
+	private function schedule( array $next ): void {
+		Functions\when( 'wp_next_scheduled' )->alias( static fn( $hook ) => $next[ $hook ] ?? false );
+		Functions\when( 'human_time_diff' )->alias( static fn( $from, $to ): string => (int) round( ( $to - $from ) / HOUR_IN_SECONDS ) . ' hours' );
+	}
+
+	/**
+	 * Cron row, by ID.
+	 *
+	 * @return array{id: string, status: string, detail: string, next: string}
+	 */
+	private function cron(): array {
+		return array_column( Doctor::checks( $this->controller(), 'wp my-scanner' ), null, 'id' )['cron'];
+	}
+
+	/**
+	 * A planned event whose run is due for more than an hour means WP-Cron does not run: the row warns, names each such
+	 * event with the time since it was due and says how to get WP-Cron going. An event due for less is no finding.
+	 *
+	 * @return void
+	 */
+	public function test_cron_warns_about_events_overdue_for_more_than_an_hour(): void {
+		$now = time();
+		$this->schedule(
+			array(
+				'test_scan'    => $now - 24 * DAY_IN_SECONDS,
+				'test_db_scan' => $now + DAY_IN_SECONDS,
+				'test_digest'  => $now - 30 * MINUTE_IN_SECONDS,
+				'test_feed'    => $now - 2 * HOUR_IN_SECONDS,
+			)
+		);
+
+		$cron = $this->cron();
+
+		self::assertSame( 'warn', $cron['status'] );
+		self::assertSame( 'Overdue: test_scan (576 hours), test_feed (2 hours)', $cron['detail'] );
+		self::assertStringContainsString( 'wp cron event run --due-now', $cron['next'] );
+	}
+
+	/**
+	 * Every planned event in the future or due for at most an hour: ok, with the next runs of both scans.
+	 *
+	 * @return void
+	 */
+	public function test_cron_is_ok_while_no_event_is_more_than_an_hour_overdue(): void {
+		$now = time();
+		$this->schedule(
+			array(
+				'test_scan'    => $now - HOUR_IN_SECONDS + 60,
+				'test_db_scan' => $now + DAY_IN_SECONDS,
+				'test_digest'  => $now + 2 * DAY_IN_SECONDS,
+			)
+		);
+
+		$cron = $this->cron();
+
+		self::assertSame( 'ok', $cron['status'] );
+		self::assertStringStartsWith( 'Next file scan ', $cron['detail'] );
+		self::assertSame( '-', $cron['next'] );
+	}
+
+	/**
+	 * A missing and an overdue scan show in one row; the next step plans the missing one first.
+	 *
+	 * @return void
+	 */
+	public function test_cron_names_missing_and_overdue_scans_together(): void {
+		$this->schedule( array( 'test_db_scan' => time() - 3 * HOUR_IN_SECONDS ) );
+
+		$cron = $this->cron();
+
+		self::assertSame( 'warn', $cron['status'] );
+		self::assertSame( 'Not scheduled: file scan; Overdue: test_db_scan (3 hours)', $cron['detail'] );
+		self::assertSame( 'Run: wp my-scanner scan schedule --frequency=weekly', $cron['next'] );
+	}
+
+	/**
+	 * Rows an add-on hands in through reportedip_scanner_doctor_checks follow the built-in rows in the same shape; a row
+	 * without ID, with an unknown status, without a detail or with the ID of another row is dropped, an ok row has nothing
+	 * to do.
+	 *
+	 * @return void
+	 */
+	public function test_add_on_rows_follow_the_built_in_rows(): void {
+		$seen = array();
+		Filters\expectApplied( 'reportedip_scanner_doctor_checks' )->once()->andReturnUsing(
+			static function ( $rows, $prefix ) use ( &$seen ): array {
+				$seen = array( $rows, $prefix );
+
+				return array(
+					array(
+						'id'     => 'feed',
+						'status' => 'warn',
+						'detail' => 'Rule feed last updated 4 days ago',
+						'next'   => 'Run: wp my-scanner feed sync',
+					),
+					array(
+						'id'     => 'extra',
+						'status' => 'ok',
+						'detail' => 'Fine',
+						'next'   => 'Nothing',
+					),
+					array(
+						'id'     => 'storage',
+						'status' => 'fail',
+						'detail' => 'Shadows the storage row',
+					),
+					array(
+						'id'     => 'state',
+						'status' => 'critical',
+						'detail' => 'Unknown status',
+					),
+					array(
+						'id'     => 'empty',
+						'status' => 'warn',
+						'detail' => '',
+					),
+					array(
+						'status' => 'warn',
+						'detail' => 'No ID',
+					),
+					'no row',
+				);
+			}
+		);
+
+		$rows = Doctor::checks( $this->controller(), 'wp my-scanner' );
+
+		self::assertSame( array( array(), 'wp my-scanner' ), $seen, 'the filter starts empty and gets the command prefix' );
+		self::assertSame( array( 'php', 'storage', 'wporg', 'cron', 'last_scan', 'verifier', 'open_findings', 'feed', 'extra' ), array_column( $rows, 'id' ) );
+		$by_id = array_column( $rows, null, 'id' );
+		self::assertSame(
+			array(
+				'id'     => 'feed',
+				'status' => 'warn',
+				'detail' => 'Rule feed last updated 4 days ago',
+				'next'   => 'Run: wp my-scanner feed sync',
+			),
+			$by_id['feed']
+		);
+		self::assertSame( '-', $by_id['extra']['next'] );
+		self::assertSame( 'ok', $by_id['storage']['status'] );
+	}
+
+	/**
+	 * The row of a rule feed names how old the data is; without data or without a time it says so. The texts come from the
+	 * engine catalog, so every host shows them in the language of the site.
+	 *
+	 * @return void
+	 */
+	public function test_feed_row_names_the_age_of_the_rules(): void {
+		Functions\when( 'human_time_diff' )->alias( static fn( $from, $to ): string => (int) round( ( $to - $from ) / DAY_IN_SECONDS ) . ' days' );
+
+		self::assertSame(
+			array(
+				'id'     => 'feed',
+				'status' => 'ok',
+				'detail' => 'Rule feed last updated 1 days ago',
+				'next'   => '-',
+			),
+			Doctor::feedRow( 'ok', DAY_IN_SECONDS, true, 'Run: wp my-scanner feed sync' )
+		);
+		self::assertSame(
+			array(
+				'id'     => 'feed',
+				'status' => 'warn',
+				'detail' => 'Rule feed last updated 4 days ago',
+				'next'   => 'Run: wp my-scanner feed sync',
+			),
+			Doctor::feedRow( 'warn', 4 * DAY_IN_SECONDS, true, 'Run: wp my-scanner feed sync' )
+		);
+		self::assertSame( 'Rule feed data is present, but no successful update is recorded', Doctor::feedRow( 'warn', null, true )['detail'] );
+		self::assertSame( 'No rule feed data yet, scans wait until the first update has arrived', Doctor::feedRow( 'fail', 60, false )['detail'] );
+		self::assertSame( '-', Doctor::feedRow( 'fail', null, false )['next'] );
 	}
 }

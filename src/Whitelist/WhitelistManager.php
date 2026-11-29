@@ -1431,14 +1431,18 @@ class WhitelistManager {
 	}
 
 	/**
-	 * Get all whitelist entries
+	 * The operator entries, like get_user_whitelist().
 	 *
-	 * @return array All whitelist entries
+	 * Until 1.0.0 this returned the merged whitelist the scan reads, with the package and feed hashes, and a host exported
+	 * the feed with it. Feed entries never leave the engine: the scan reads them through is_hash_whitelisted() and
+	 * is_whitelisted(), lists and exports carry only what the operator approved.
+	 *
+	 * @deprecated 1.0.1 Use get_user_whitelist().
+	 *
+	 * @return array Operator entries by hash.
 	 */
 	public function get_all_whitelist() {
-		$this->ensure_whitelist_loaded();
-
-		return $this->whitelist;
+		return $this->get_user_whitelist();
 	}
 
 	/**

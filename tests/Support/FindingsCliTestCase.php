@@ -18,6 +18,7 @@ namespace ReportedIP\Scanner\Engine\Tests\Support;
 use Brain\Monkey\Functions;
 use ReportedIP\Scanner\Engine\Cli\Registrar;
 use ReportedIP\Scanner\Engine\Contracts\VerdictProviderInterface;
+use ReportedIP\Scanner\Engine\Contracts\WhitelistFeedInterface;
 use ReportedIP\Scanner\Engine\Database\DbWhitelistManager;
 use ReportedIP\Scanner\Engine\Reporting\FindingsLedger;
 use ReportedIP\Scanner\Engine\Runtime;
@@ -76,11 +77,12 @@ abstract class FindingsCliTestCase extends CliTestCase {
 	 * @param array<string, mixed>|null $file     Stored file result.
 	 * @param array<string, mixed>|null $db       Stored database result.
 	 * @param VerdictProviderInterface|null $verdicts Verdicts for hashes and content fingerprints.
+	 * @param WhitelistFeedInterface|null   $feed     Feed of both whitelist managers.
 	 * @return ScanController
 	 */
-	protected function register( ?array $file = null, ?array $db = null, ?VerdictProviderInterface $verdicts = null ): ScanController {
-		$whitelist   = new WhitelistManager();
-		$dbWhitelist = new DbWhitelistManager();
+	protected function register( ?array $file = null, ?array $db = null, ?VerdictProviderInterface $verdicts = null, ?WhitelistFeedInterface $feed = null ): ScanController {
+		$whitelist   = new WhitelistManager( $feed );
+		$dbWhitelist = new DbWhitelistManager( $feed );
 		if ( null !== $verdicts ) {
 			$whitelist->set_verdict_cache( $verdicts );
 			$dbWhitelist->set_verdict_cache( $verdicts );

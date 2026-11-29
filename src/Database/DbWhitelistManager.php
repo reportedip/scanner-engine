@@ -560,19 +560,6 @@ class DbWhitelistManager {
 	}
 
 	/**
-	 * Get default whitelist
-	 *
-	 * @return array Default whitelist entries
-	 */
-	public function get_default_whitelist() {
-		if ( $this->default_whitelist === null ) {
-			$this->load_default_whitelist();
-		}
-
-		return $this->default_whitelist;
-	}
-
-	/**
 	 * Check if finding matches default whitelist pattern
 	 *
 	 * @param string $key Finding key (e.g., option_123_base64_decode)
