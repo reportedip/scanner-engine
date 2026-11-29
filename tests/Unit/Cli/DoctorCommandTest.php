@@ -188,4 +188,21 @@ final class DoctorCommandTest extends CliTestCase {
 
 		self::assertStringContainsString( 'Last scan 8 days ago', $this->rows()['last_scan']['detail'] );
 	}
+
+	/**
+	 * WP-CLI shows the first line of the docblock as the short description in `wp help`: it is one whole sentence, and
+	 * the help names no product, since every host (also a white label one) shows it.
+	 *
+	 * @return void
+	 */
+	public function test_help_has_a_one_line_summary_and_no_product_name(): void {
+		$doc   = (string) ( new \ReflectionMethod( DoctorCommand::class, '__invoke' ) )->getDocComment();
+		$lines = array_map( static fn( string $line ): string => trim( (string) preg_replace( '#^\s*/?\*+/?#', '', $line ) ), explode( "\n", $doc ) );
+		$lines = array_values( array_filter( $lines, static fn( string $line ): bool => $line !== '' ) );
+
+		self::assertStringEndsWith( '.', $lines[0] );
+		self::assertStringStartsWith( 'Every row', $lines[1] );
+		self::assertStringNotContainsString( 'Scanner Pro', $doc );
+		self::assertStringNotContainsString( 'ReportedIP', $doc );
+	}
 }

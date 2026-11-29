@@ -560,6 +560,25 @@ class DbWhitelistManager {
 	}
 
 	/**
+	 * The operator entries, like get_whitelist().
+	 *
+	 * Until 1.0.0 this returned the default whitelist of the package and the feed, and engine 1.0.1 removed it. It is
+	 * back as an alias, so a host on ^1.0 does not fail, but feed entries never leave the engine: the scan reads them
+	 * through is_default_whitelisted() and is_post_content_whitelisted().
+	 *
+	 * @deprecated 1.0.1 Use get_whitelist().
+	 *
+	 * @return array Operator entries by key.
+	 */
+	public function get_default_whitelist() {
+		if ( function_exists( '_deprecated_function' ) ) {
+			_deprecated_function( __METHOD__, '1.0.1', 'get_whitelist()' );
+		}
+
+		return $this->get_whitelist();
+	}
+
+	/**
 	 * Check if finding matches default whitelist pattern
 	 *
 	 * @param string $key Finding key (e.g., option_123_base64_decode)
@@ -831,6 +850,9 @@ class DbWhitelistManager {
 	/**
 	 * Check script content against whitelist
 	 *
+	 * A script with a source is approved by the script domains alone; the code patterns describe inline code, and a URL
+	 * or attribute that happens to contain such a snippet approves nothing.
+	 *
 	 * @param string $content Content to check
 	 * @return bool True if whitelisted
 	 */
@@ -844,6 +866,9 @@ class DbWhitelistManager {
 			if ( $this->is_url_whitelisted( $url, $script_domains ) ) {
 				return true;
 			}
+		}
+		if ( $urls !== array() ) {
+			return false;
 		}
 
 		foreach ( $script_patterns as $pattern_data ) {
@@ -916,7 +941,7 @@ class DbWhitelistManager {
 			$type    = $domain_data['type'];
 
 			if ( $type === 'exact' ) {
-				if ( strpos( $host, $pattern ) !== false || strpos( $full_url, $pattern ) !== false ) {
+				if ( self::url_matches_entry( $full_url, (string) $pattern ) ) {
 					return true;
 				}
 			} elseif ( $type === 'contains' ) {
@@ -932,6 +957,35 @@ class DbWhitelistManager {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Whether a URL loads from the host of an entry (host, or host and path), the way a browser reads the URL: the host
+	 * itself or a subdomain of it, below the path of the entry when it has one.
+	 *
+	 * Userinfo (@) or a port other than 443 in the authority, and dot segments in the path, let the browser load
+	 * something else than the host and path read here; such a URL matches no entry. A foreign host that carries the
+	 * entry in its path, its query or as the start of its own name does not match either.
+	 *
+	 * @param string $url   Normalised URL.
+	 * @param string $entry Host with an optional path, for example youtube.com/embed.
+	 * @return bool
+	 */
+	public static function url_matches_entry( $url, $entry ) {
+		$parts = explode( '/', strtolower( (string) preg_replace( '#^[a-z][a-z0-9+.-]*://#i', '', trim( $entry ) ) ), 2 );
+		$below = isset( $parts[1] ) && trim( $parts[1], '/' ) !== '' ? '/' . trim( $parts[1], '/' ) : '';
+		$host  = strtolower( (string) wp_parse_url( $url, PHP_URL_HOST ) );
+		$path  = (string) wp_parse_url( $url, PHP_URL_PATH );
+		if (
+			$host === '' || $parts[0] === ''
+			|| preg_match( '#^(?:https?:)?//([^/?\#]*)#i', $url, $authority ) !== 1
+			|| preg_match( '/@|:(?!443$)/', $authority[1] ) === 1
+			|| preg_match( '#(?:^|/)(?:\.|%2e){1,2}(?:/|$)#i', $path ) === 1
+		) {
+			return false;
+		}
+
+		return ( $host === $parts[0] || substr( $host, -strlen( '.' . $parts[0] ) ) === '.' . $parts[0] ) && ( $below === '' || strpos( $path . '/', $below . '/' ) === 0 );
 	}
 
 	/**

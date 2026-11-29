@@ -1442,6 +1442,10 @@ class WhitelistManager {
 	 * @return array Operator entries by hash.
 	 */
 	public function get_all_whitelist() {
+		if ( function_exists( '_deprecated_function' ) ) {
+			_deprecated_function( __METHOD__, '1.0.1', 'get_user_whitelist()' );
+		}
+
 		return $this->get_user_whitelist();
 	}
 

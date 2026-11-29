@@ -337,4 +337,117 @@ final class DoctorChecksTest extends CliTestCase {
 		self::assertSame( 'No rule feed data yet, scans wait until the first update has arrived', Doctor::feedRow( 'fail', 60, false )['detail'] );
 		self::assertSame( '-', Doctor::feedRow( 'fail', null, false )['next'] );
 	}
+
+	/**
+	 * Runs the cron row with the given next runs of the recurring events and the given cron array, as often as needed for
+	 * the clock not to tick during the run, so a boundary of exactly one hour is tested exactly.
+	 *
+	 * @param callable(int): array<string, int>      $next Next run by hook, from the time of the run.
+	 * @param callable(int): array<int, array<mixed>> $cron Cron array, from the time of the run.
+	 * @return array{id: string, status: string, detail: string, next: string}
+	 */
+	private function cronAt( callable $next, callable $cron ): array {
+		for ( $try = 0; $try < 5; $try++ ) {
+			$now = time();
+			$this->schedule( $next( $now ) );
+			Functions\when( '_get_cron_array' )->justReturn( $cron( $now ) );
+			$row = $this->cron();
+			if ( time() === $now ) {
+				return $row;
+			}
+		}
+		self::fail( 'The clock ticked during every run.' );
+	}
+
+	/**
+	 * An event due exactly one hour ago is not overdue yet, one second more is.
+	 *
+	 * @return void
+	 */
+	public function test_cron_counts_exactly_one_hour_as_not_overdue(): void {
+		$recurring = static fn( int $offset ): callable => static fn( int $now ): array => array(
+			'test_scan'    => $now - HOUR_IN_SECONDS - $offset,
+			'test_db_scan' => $now + DAY_IN_SECONDS,
+		);
+		$none      = static fn( int $now ): array => array();
+
+		self::assertSame( 'ok', $this->cronAt( $recurring( 0 ), $none )['status'] );
+		self::assertSame( 'warn', $this->cronAt( $recurring( 1 ), $none )['status'] );
+	}
+
+	/**
+	 * The next chunk of a running scan carries the scan ID as argument; a chunk due for more than an hour means the chunk
+	 * chain hangs, the row names its hook and how long it is overdue, also while both recurring scans lie in the future.
+	 *
+	 * @return void
+	 */
+	public function test_cron_warns_about_a_stalled_chunk_chain(): void {
+		$future = static fn( int $now ): array => array(
+			'test_scan'    => $now + DAY_IN_SECONDS,
+			'test_db_scan' => $now + DAY_IN_SECONDS,
+		);
+		$event  = static fn( string $scan ): array => array(
+			md5( serialize( array( $scan ) ) ) => array(
+				'schedule' => false,
+				'args'     => array( $scan ),
+			),
+		);
+
+		$row = $this->cronAt(
+			$future,
+			static fn( int $now ): array => array(
+				$now - 3 * HOUR_IN_SECONDS => array( 'test_scan_chunk' => $event( 'scan_a' ) ),
+				$now - 2 * HOUR_IN_SECONDS => array( 'test_scan_chunk' => $event( 'scan_b' ) ),
+				$now + 60                  => array( 'test_db_scan_chunk' => $event( 'db_scan_c' ) ),
+				$now - 5 * HOUR_IN_SECONDS => array( 'other_plugin_hook' => $event( 'x' ) ),
+				'version'                  => 2,
+			)
+		);
+		self::assertSame( 'warn', $row['status'] );
+		self::assertSame( 'Overdue: test_scan_chunk (3 hours)', $row['detail'] );
+		self::assertStringContainsString( 'Open the site once', $row['next'] );
+
+		$row = $this->cronAt(
+			$future,
+			static fn( int $now ): array => array(
+				$now - HOUR_IN_SECONDS + 1 => array( 'test_db_scan_chunk' => $event( 'db_scan_c' ) ),
+			)
+		);
+		self::assertSame( 'ok', $row['status'] );
+	}
+
+	/**
+	 * With DISABLE_WP_CRON only the system cron job runs the events: the advice names it instead of opening the site.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 * @return void
+	 */
+	public function test_cron_advice_without_wp_cron_names_the_system_cron(): void {
+		define( 'DISABLE_WP_CRON', true );
+
+		$row = $this->cronAt(
+			static fn( int $now ): array => array(
+				'test_scan'    => $now - DAY_IN_SECONDS,
+				'test_db_scan' => $now + DAY_IN_SECONDS,
+			),
+			static fn( int $now ): array => array()
+		);
+
+		self::assertSame( 'warn', $row['status'] );
+		self::assertSame( 'WP-Cron is switched off on this site (DISABLE_WP_CRON). Check that the system cron job runs wp cron event run --due-now every five minutes.', $row['next'] );
+	}
+
+	/**
+	 * A filter result that is no list adds no row and breaks none.
+	 *
+	 * @return void
+	 */
+	public function test_add_on_result_that_is_no_list_is_ignored(): void {
+		foreach ( array( 'no list', null, 42 ) as $result ) {
+			Filters\expectApplied( 'reportedip_scanner_doctor_checks' )->once()->andReturn( $result );
+
+			self::assertSame( array( 'php', 'storage', 'wporg', 'cron', 'last_scan', 'verifier', 'open_findings' ), array_column( Doctor::checks( $this->controller(), 'wp my-scanner' ), 'id' ) );
+		}
+	}
 }

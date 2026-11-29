@@ -15,6 +15,7 @@ declare(strict_types=1);
 
 namespace ReportedIP\Scanner\Engine\Tests\Unit;
 
+use Brain\Monkey\Functions;
 use ReportedIP\Scanner\Engine\Cli\Context;
 use ReportedIP\Scanner\Engine\Cli\DbWhitelistCommand;
 use ReportedIP\Scanner\Engine\Cli\ExitCode;
@@ -23,6 +24,7 @@ use ReportedIP\Scanner\Engine\Database\DbWhitelistManager;
 use ReportedIP\Scanner\Engine\Tests\Support\FakeWhitelistFeed;
 use ReportedIP\Scanner\Engine\Tests\Support\FakeWpCli;
 use ReportedIP\Scanner\Engine\Tests\Support\FindingsCliTestCase;
+use ReportedIP\Scanner\Engine\Whitelist\WhitelistManager;
 
 /**
  * The feed whitelists are a paid asset of the central service: the scan uses them, but a list or an export goes to an
@@ -93,7 +95,8 @@ final class WhitelistFeedNotExportedTest extends FindingsCliTestCase {
 		self::assertTrue( $manager->is_feature_whitelisted( ABSPATH . FakeWhitelistFeed::PATTERN . 'x.php', 'all' ), 'the scan uses the feed pattern' );
 
 		self::assertSame( array( self::OPERATOR_HASH ), array_keys( $manager->get_user_whitelist() ) );
-		self::assertSame( array( self::OPERATOR_HASH ), array_keys( $manager->get_all_whitelist() ), 'the former merged getter' );
+		Functions\expect( '_deprecated_function' )->once()->with( WhitelistManager::class . '::get_all_whitelist', '1.0.1', 'get_user_whitelist()' );
+		self::assertSame( array( self::OPERATOR_HASH ), array_keys( $manager->get_all_whitelist() ), 'the former merged getter, deprecated' );
 
 		$export = (string) $manager->export_whitelist_json();
 		self::assertNoFeedEntry( $export, 'export_whitelist_json()' );
@@ -130,7 +133,8 @@ final class WhitelistFeedNotExportedTest extends FindingsCliTestCase {
 		self::assertTrue( $manager->is_default_whitelisted( 'option_7_feed', FakeWhitelistFeed::DB_OPTION ), 'the scan uses the feed entry' );
 
 		self::assertSame( array( self::OPERATOR_KEY ), array_keys( $manager->get_whitelist() ) );
-		self::assertFalse( method_exists( DbWhitelistManager::class, 'get_default_whitelist' ), 'no getter hands out the package and feed entries' );
+		Functions\expect( '_deprecated_function' )->once()->with( DbWhitelistManager::class . '::get_default_whitelist', '1.0.1', 'get_whitelist()' );
+		self::assertSame( array( self::OPERATOR_KEY ), array_keys( $manager->get_default_whitelist() ), 'the former package and feed getter, deprecated' );
 
 		$export = (string) $manager->export_whitelist_json();
 		self::assertNoFeedEntry( $export, 'export_whitelist_json()' );

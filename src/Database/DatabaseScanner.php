@@ -284,7 +284,7 @@ class DatabaseScanner {
 					$tag_content = $match[0];
 					$offset      = $match[1];
 
-					if ( $this->whitelist_manager->is_post_content_whitelisted( $tag_content, $pattern_key ) ) {
+					if ( $this->is_whitelisted_tag( $tag_content, $pattern_key ) ) {
 						++$clean_matches;
 						continue;
 					}
@@ -586,6 +586,51 @@ class DatabaseScanner {
 	}
 
 	/**
+	 * Whether the database whitelist approves a tag, judged by what it loads and never by other attribute text.
+	 *
+	 * Every attribute ending in src that carries a host (the real src and the data-src of lazy loaders alike) has to be
+	 * approved on its own, each handed to the whitelist as a tag with that one src; a script without such an attribute
+	 * and without src by its inline code alone. A tag whose opening part does not end inside the match, or that carries
+	 * srcdoc, an event handler attribute or an opaque URL in an attribute ending in src, is never approved: a whitelist
+	 * pattern must not lift the checks of is_benign_embed_tag() and is_known_embed_tag().
+	 *
+	 * @param string $tag_content Complete tag.
+	 * @param string $pattern_key Pattern key ('script_tag' | 'iframe_tag').
+	 * @return bool
+	 */
+	private function is_whitelisted_tag( $tag_content, $pattern_key ) {
+		$attributes = self::tag_attributes( $tag_content, $closed );
+		if ( ! $closed ) {
+			return false;
+		}
+		foreach ( $attributes as $attribute ) {
+			if ( $attribute[0] === 'srcdoc' || strpos( $attribute[0], 'on' ) === 0 || ( substr( $attribute[0], -3 ) === 'src' && $this->is_opaque_url( $attribute[1] ) ) ) {
+				return false;
+			}
+		}
+
+		$name    = $pattern_key === 'script_tag' ? 'script' : 'iframe';
+		$sources = $this->hosted_src_values( $tag_content );
+		if ( $sources === array() ) {
+			if ( $name !== 'script' || self::tag_src( $tag_content ) !== null ) {
+				return false;
+			}
+			$code = (string) preg_replace( '#</script\s*>\s*\z#i', '', substr( $tag_content, $closed ) );
+
+			return $this->whitelist_manager->is_post_content_whitelisted( '<script>' . $code . '</script>', $pattern_key );
+		}
+
+		foreach ( $sources as $source ) {
+			$quoted = str_replace( array( '"', "'", '<', '>' ), array( '%22', '%27', '%3C', '%3E' ), $source );
+			if ( ! $this->whitelist_manager->is_post_content_whitelisted( '<' . $name . ' src="' . $quoted . '"></' . $name . '>', $pattern_key ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
 	 * Whether an iframe embeds from well known embed hosts only (data/known-embed-hosts.php).
 	 *
 	 * The real src and every other attribute ending in src that carries a host have to point to such a host. A tag with
@@ -620,32 +665,18 @@ class DatabaseScanner {
 	}
 
 	/**
-	 * Whether one URL points to a well known embed host, below the path of its entry when the entry has one.
-	 *
-	 * Userinfo (@) or a port other than 443 in the authority, and dot segments in the path, let the browser load
-	 * something else than the host and path read here; such a URL is no known embed.
+	 * Whether one URL points to a well known embed host, below the path of its entry when the entry has one
+	 * (DbWhitelistManager::url_matches_entry()).
 	 *
 	 * @param string $src Normalised URL with a host.
 	 * @return bool
 	 */
 	private function is_known_embed_source( $src ) {
-		$host = (string) $this->extract_host_from_src( $src );
-		$path = (string) wp_parse_url( $src, PHP_URL_PATH );
-		if (
-			preg_match( '#^(?:https?:)?//([^/?\#]*)#i', $src, $authority ) !== 1
-			|| preg_match( '/@|:(?!443$)/', $authority[1] ) === 1
-			|| preg_match( '#(?:^|/)(?:\.|%2e){1,2}(?:/|$)#i', $path ) === 1
-		) {
-			return false;
-		}
-
 		if ( $this->known_embed_hosts === null ) {
 			$this->known_embed_hosts = (array) include dirname( __DIR__, 2 ) . '/data/known-embed-hosts.php';
 		}
 		foreach ( $this->known_embed_hosts as $entry ) {
-			$parts = explode( '/', (string) $entry, 2 );
-			$below = isset( $parts[1] ) ? '/' . $parts[1] : '';
-			if ( ( $host === $parts[0] || substr( $host, -strlen( '.' . $parts[0] ) ) === '.' . $parts[0] ) && ( $below === '' || strpos( $path . '/', $below . '/' ) === 0 ) ) {
+			if ( DbWhitelistManager::url_matches_entry( $src, (string) $entry ) ) {
 				return true;
 			}
 		}

@@ -74,6 +74,7 @@ abstract class CliTestCase extends TestCase {
 		Functions\when( 'set_transient' )->justReturn( true );
 		Functions\when( 'delete_transient' )->justReturn( true );
 		Functions\when( 'wp_next_scheduled' )->justReturn( false );
+		Functions\when( '_get_cron_array' )->justReturn( array() );
 		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
 		Functions\when( 'wp_clear_scheduled_hook' )->justReturn( 0 );
 		Functions\when( 'wp_generate_password' )->justReturn( 'abcd1234' );

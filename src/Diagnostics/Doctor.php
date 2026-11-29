@@ -181,7 +181,8 @@ final class Doctor {
 
 	/**
 	 * Scheduled scanner events; warns when the file or the database scan is missing, or when a planned event (both scans,
-	 * the weekly overview, the feed sync of a host that plans one) is due for more than OVERDUE_AFTER.
+	 * the weekly overview, the feed sync of a host that plans one, the next chunk of a running scan) is due for more than
+	 * OVERDUE_AFTER. The advice follows DISABLE_WP_CRON: without WP-Cron only the system cron job runs the events.
 	 *
 	 * @param string $commandPrefix Command prefix.
 	 * @return array{id: string, status: string, detail: string, next: string}
@@ -212,6 +213,21 @@ final class Doctor {
 			}
 		}
 
+		/** Chunk events carry the scan ID as argument, which wp_next_scheduled() without arguments never finds. */
+		$cron = _get_cron_array();
+		foreach ( array( 'scan_chunk', 'db_scan_chunk' ) as $event ) {
+			$hook = Runtime::host()->hookName( $event );
+			$due  = array();
+			foreach ( is_array( $cron ) ? $cron : array() as $time => $hooks ) {
+				if ( is_array( $hooks ) && isset( $hooks[ $hook ] ) ) {
+					$due[] = (int) $time;
+				}
+			}
+			if ( $due !== array() && min( $due ) < time() - self::OVERDUE_AFTER ) {
+				$overdue[] = $hook . ' (' . human_time_diff( min( $due ), time() ) . ')';
+			}
+		}
+
 		$found = array();
 		if ( $missing !== array() ) {
 			/* translators: %s: the scans without a planned run, for example file scan, database scan */
@@ -222,12 +238,11 @@ final class Doctor {
 			$found[] = sprintf( __( 'Overdue: %s', 'reportedip-malware-scanner' ), implode( ', ', $overdue ) );
 		}
 		if ( $found !== array() ) {
-			return self::row(
-				'cron',
-				'warn',
-				implode( '; ', $found ),
-				$missing !== array() ? self::command( $commandPrefix, 'scan schedule --frequency=weekly' ) : __( 'WP-Cron did not run these events. Open the site once, or have the server run wp cron event run --due-now every five minutes.', 'reportedip-malware-scanner' )
-			);
+			$advice = defined( 'DISABLE_WP_CRON' ) && DISABLE_WP_CRON
+				? __( 'WP-Cron is switched off on this site (DISABLE_WP_CRON). Check that the system cron job runs wp cron event run --due-now every five minutes.', 'reportedip-malware-scanner' )
+				: __( 'WP-Cron did not run these events. Open the site once, or have the server run wp cron event run --due-now every five minutes.', 'reportedip-malware-scanner' );
+
+			return self::row( 'cron', 'warn', implode( '; ', $found ), $missing !== array() ? self::command( $commandPrefix, 'scan schedule --frequency=weekly' ) : $advice );
 		}
 
 		/* translators: 1: date and time of the next file scan, 2: date and time of the next database scan */
