@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.3] - 2026-11-29
+
+### Fixed
+- Database scan with a feed: a lazy loaded embed whose placeholder is a raster `data:image` (gif, png, jpeg, webp) or a file on the own host or a safe CDN is approved again when the whitelist approves the video, as before 1.0.2. A tag is approved when the whitelist approves at least one of its sources and every other source loads from the own host or a safe CDN.
+- An inline script with `eval(`, `atob(`, `fromCharCode` or `document.write(unescape` stays a finding even when a code pattern of the whitelist matches it.
+- `srcdoc` and event handler attributes keep a tag a finding also when every source loads from the own host or a safe CDN. The feed may list embed hosts such as youtube.com as safe CDN, and that list let `<iframe src="https://www.youtube.com/embed/x" srcdoc="...">` or a script with `onload` code pass the benign stage.
+
 ## [1.0.2] - 2026-11-29
 
 ### Fixed

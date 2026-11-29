@@ -407,13 +407,18 @@ final class DoctorChecksTest extends CliTestCase {
 		self::assertSame( 'Overdue: test_scan_chunk (3 hours)', $row['detail'] );
 		self::assertStringContainsString( 'Open the site once', $row['next'] );
 
-		$row = $this->cronAt(
-			$future,
-			static fn( int $now ): array => array(
-				$now - HOUR_IN_SECONDS + 1 => array( 'test_db_scan_chunk' => $event( 'db_scan_c' ) ),
-			)
-		);
-		self::assertSame( 'ok', $row['status'] );
+		foreach ( array(
+			0 => 'ok',
+			1 => 'warn',
+		) as $offset => $status ) {
+			$row = $this->cronAt(
+				$future,
+				static fn( int $now ): array => array(
+					$now - HOUR_IN_SECONDS - $offset => array( 'test_db_scan_chunk' => $event( 'db_scan_c' ) ),
+				)
+			);
+			self::assertSame( $status, $row['status'], 'chunk due ' . ( HOUR_IN_SECONDS + $offset ) . ' s ago' );
+		}
 	}
 
 	/**

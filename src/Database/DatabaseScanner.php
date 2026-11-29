@@ -588,11 +588,15 @@ class DatabaseScanner {
 	/**
 	 * Whether the database whitelist approves a tag, judged by what it loads and never by other attribute text.
 	 *
-	 * Every attribute ending in src that carries a host (the real src and the data-src of lazy loaders alike) has to be
-	 * approved on its own, each handed to the whitelist as a tag with that one src; a script without such an attribute
-	 * and without src by its inline code alone. A tag whose opening part does not end inside the match, or that carries
-	 * srcdoc, an event handler attribute or an opaque URL in an attribute ending in src, is never approved: a whitelist
-	 * pattern must not lift the checks of is_benign_embed_tag() and is_known_embed_tag().
+	 * Each attribute ending in src that carries a host (the real src and the data-src of lazy loaders alike) is handed to
+	 * the whitelist on its own, as a tag with that one src. The tag is approved when the whitelist approves at least one
+	 * of them and every other one loads from the own host or a safe CDN, the trust of is_benign_embed_tag(); so a lazy
+	 * loader's placeholder file next to an approved video passes. A raster data: image in the real src is such a
+	 * placeholder too (it runs no code); every other opaque URL in an attribute ending in src, srcdoc, an event handler
+	 * attribute or an opening part that does not end inside the match keeps the tag from approval. A script without
+	 * such an attribute and without src is judged by its inline code alone, and never approved while that code carries
+	 * an indicator of decoded or generated code (INLINE_CODE_INDICATORS): a whitelist pattern does not lift the checks of
+	 * is_benign_embed_tag() and is_known_embed_tag().
 	 *
 	 * @param string $tag_content Complete tag.
 	 * @param string $pattern_key Pattern key ('script_tag' | 'iframe_tag').
@@ -604,7 +608,8 @@ class DatabaseScanner {
 			return false;
 		}
 		foreach ( $attributes as $attribute ) {
-			if ( $attribute[0] === 'srcdoc' || strpos( $attribute[0], 'on' ) === 0 || ( substr( $attribute[0], -3 ) === 'src' && $this->is_opaque_url( $attribute[1] ) ) ) {
+			$placeholder = $attribute[0] === 'src' && preg_match( '#^data:image/(?:gif|png|jpeg|webp)[;,]#i', $attribute[1] ) === 1;
+			if ( $attribute[0] === 'srcdoc' || strpos( $attribute[0], 'on' ) === 0 || ( substr( $attribute[0], -3 ) === 'src' && ! $placeholder && $this->is_opaque_url( $attribute[1] ) ) ) {
 				return false;
 			}
 		}
@@ -617,17 +622,44 @@ class DatabaseScanner {
 			}
 			$code = (string) preg_replace( '#</script\s*>\s*\z#i', '', substr( $tag_content, $closed ) );
 
-			return $this->whitelist_manager->is_post_content_whitelisted( '<script>' . $code . '</script>', $pattern_key );
+			return ! self::has_code_indicator( $code ) && $this->whitelist_manager->is_post_content_whitelisted( '<script>' . $code . '</script>', $pattern_key );
 		}
 
+		$approved = false;
 		foreach ( $sources as $source ) {
 			$quoted = str_replace( array( '"', "'", '<', '>' ), array( '%22', '%27', '%3C', '%3E' ), $source );
-			if ( ! $this->whitelist_manager->is_post_content_whitelisted( '<' . $name . ' src="' . $quoted . '"></' . $name . '>', $pattern_key ) ) {
+			if ( $this->whitelist_manager->is_post_content_whitelisted( '<' . $name . ' src="' . $quoted . '"></' . $name . '>', $pattern_key ) ) {
+				$approved = true;
+				continue;
+			}
+			$host = (string) $this->extract_host_from_src( $source );
+			if ( ! $this->is_same_site_host( $host ) && ! $this->whitelist_manager->isSafeCdnHost( $host ) ) {
 				return false;
 			}
 		}
 
-		return true;
+		return $approved;
+	}
+
+	/**
+	 * Indicators of decoded or generated code in an inline script; one of them keeps the script a finding.
+	 */
+	private const INLINE_CODE_INDICATORS = array( 'eval(', 'atob(', 'fromCharCode', 'document.write(unescape' );
+
+	/**
+	 * Whether script code carries one of INLINE_CODE_INDICATORS (case insensitive).
+	 *
+	 * @param string $code Script code.
+	 * @return bool
+	 */
+	private static function has_code_indicator( $code ) {
+		foreach ( self::INLINE_CODE_INDICATORS as $indicator ) {
+			if ( stripos( $code, $indicator ) !== false ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -716,7 +748,8 @@ class DatabaseScanner {
 	 *
 	 * Rules:
 	 * - Tag with src: a relative or own (site host) src and a src pointing to a safe CDN domain are harmless; any other
-	 * external src stays a finding, so does any opaque URL (is_opaque_url()) in an attribute ending in src.
+	 * external src stays a finding, so does any opaque URL (is_opaque_url()) in an attribute ending in src, srcdoc and any
+	 * event handler attribute.
 	 * - Inline script without src: only a finding when a secondary indicator is present (eval(, atob(, fromCharCode, which
 	 * also covers String.fromCharCode, or document.write(unescape).
 	 * - Iframe without src: stays a finding (not verifiable, for example srcdoc).
@@ -732,9 +765,12 @@ class DatabaseScanner {
 			return false;
 		}
 
-		/** Code or content behind a scheme such as data: or javascript:, or a host parse_url cannot read, keeps the finding. */
+		/**
+		 * Code or content behind a scheme such as data: or javascript:, or a host parse_url cannot read, keeps the finding; so
+		 * do srcdoc and event handlers, which carry their own content or code whatever host the sources name.
+		 */
 		foreach ( $attributes as $attribute ) {
-			if ( substr( $attribute[0], -3 ) === 'src' && $this->is_opaque_url( $attribute[1] ) ) {
+			if ( $attribute[0] === 'srcdoc' || strpos( $attribute[0], 'on' ) === 0 || ( substr( $attribute[0], -3 ) === 'src' && $this->is_opaque_url( $attribute[1] ) ) ) {
 				return false;
 			}
 		}
@@ -753,14 +789,7 @@ class DatabaseScanner {
 		}
 
 		if ( $pattern_key === 'script_tag' ) {
-			$indicators = array( 'eval(', 'atob(', 'fromCharCode', 'document.write(unescape' );
-			foreach ( $indicators as $indicator ) {
-				if ( stripos( $tag_content, $indicator ) !== false ) {
-					return false;
-				}
-			}
-
-			return true;
+			return ! self::has_code_indicator( $tag_content );
 		}
 
 		return false;
