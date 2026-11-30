@@ -202,6 +202,23 @@ final class DatabaseScannerEmbedTest extends TestCase {
 	}
 
 	/**
+	 * The UTF-8 encoder of the URL normalisation gives the bytes of mb_chr() at every boundary and U+FFFD where mb_chr()
+	 * fails, so a host without the mbstring extension decodes numeric references the same way.
+	 *
+	 * @return void
+	 */
+	public function test_code_point_encoder_matches_mb_chr(): void {
+		$encode = new \ReflectionMethod( DatabaseScanner::class, 'utf8_char' );
+		$encode->setAccessible( true );
+		foreach ( array( 0x21, 0x7e, 0x80, 0xe9, 0x7ff, 0x800, 0x2f, 0xd7ff, 0xe000, 0xfffd, 0xffff, 0x10000, 0x1f600, 0x10ffff ) as $code ) {
+			self::assertSame( mb_chr( $code, 'UTF-8' ), $encode->invoke( null, $code ), dechex( $code ) );
+		}
+		foreach ( array( 0xd800, 0xdfff, 0x110000, -1 ) as $code ) {
+			self::assertSame( "\u{FFFD}", $encode->invoke( null, $code ), dechex( $code ) );
+		}
+	}
+
+	/**
 	 * Finding of the per-row post inspection, which has to report one.
 	 *
 	 * @param string $content Post content.

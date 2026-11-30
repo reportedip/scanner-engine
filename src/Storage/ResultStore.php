@@ -102,14 +102,7 @@ class ResultStore {
 		 */
 		$json = GuardedJson::encode( $data );
 		if ( $json === null ) {
-			error_log(
-				sprintf(
-					'%s Malware Scanner: state file %s could not be encoded (%s)',
-					\ReportedIP\Scanner\Engine\Runtime::host()->logPrefix(),
-					$filename,
-					json_last_error_msg()
-				)
-			);
+			\ReportedIP\Scanner\Engine\Runtime::host()->log( sprintf( 'Malware Scanner: state file %s could not be encoded (%s)', $filename, json_last_error_msg() ), 'error' );
 			return false;
 		}
 

@@ -178,7 +178,8 @@ class NotificationManager {
 		$body .= "\n" . self::SEPARATOR . "\n\n";
 
 		foreach ( $this->groupBySeverity( $openEntries ) as $severity => $entries ) {
-			$body .= '--- ' . mb_strtoupper( $this->severityLabel( $severity ), 'UTF-8' ) . ' (' . count( $entries ) . ") ---\n";
+			$label = $this->severityLabel( $severity );
+			$body .= '--- ' . ( function_exists( 'mb_strtoupper' ) ? mb_strtoupper( $label, 'UTF-8' ) : strtoupper( $label ) ) . ' (' . count( $entries ) . ") ---\n";
 			foreach ( $entries as $entry ) {
 				$firstSeen = (int) ( $entry['first_seen'] ?? 0 );
 				$dateLabel = $firstSeen > 0 ? date( 'd.m.Y', $firstSeen ) : __( 'unknown', 'reportedip-malware-scanner' );
@@ -501,7 +502,8 @@ class NotificationManager {
 		$block = __( 'New findings since the last check:', 'reportedip-malware-scanner' ) . "\n\n";
 
 		foreach ( $newEntries as $entry ) {
-			$severity = mb_strtolower( $this->severityLabel( (string) ( $entry['severity'] ?? 'medium' ) ), 'UTF-8' );
+			$severity = $this->severityLabel( (string) ( $entry['severity'] ?? 'medium' ) );
+			$severity = function_exists( 'mb_strtolower' ) ? mb_strtolower( $severity, 'UTF-8' ) : strtolower( $severity );
 			// translators: 1: location of the finding, 2: severity level such as critical or high.
 			$block .= '  - ' . sprintf( __( '%1$s (severity: %2$s)', 'reportedip-malware-scanner' ), $this->formatIdentifiers( $entry ), $severity ) . "\n";
 		}

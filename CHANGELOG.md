@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.0.5] - 2026-11-30
+
+### Security
+- A store file in the old var_export format (up to 6.5.15 of the predecessor) is read with the tokenizer instead of `include`: only literal arrays, strings, numbers, true, false and null count, anything else is refused, so no store file under `wp-content` is ever run as code. The migration into the guarded format stays lossless.
+
+### Fixed
+- The URL check of the database scan decodes numeric character references with its own UTF-8 encoder instead of `mb_chr()`, so it runs on hosts without the mbstring extension (WordPress brings `mb_chr()` only from 7.1). The bytes are those of `mb_chr()`, a surrogate or a value past U+10FFFF gives U+FFFD as before.
+- The weekly overview and the new-findings block of the mails fall back to `strtoupper()` and `strtolower()` without the mbstring extension instead of ending in a fatal error.
+- A state file that cannot be encoded is reported through the host log at level error instead of a direct `error_log()`.
+
+### Changed
+- wordpress.org review: the signature file template of `SignatureLinter` is a plain string instead of a nowdoc (the output is byte-identical), the CLI command filter is named literally in `apply_filters()`, and the three prepared queries of the database scan pass `prepare()` straight to `get_results()` on a local `$wpdb`, so Plugin Check reads them as prepared.
+
 ## [1.0.4] - 2026-11-30
 
 ### Fixed

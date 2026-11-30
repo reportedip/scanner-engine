@@ -29,8 +29,8 @@ use ReportedIP\Scanner\Engine\Runtime;
  * lost entries during bulk whitelisting (lost update through the cached include state).
  *
  * This store keeps the data in the GuardedJson format (exit guard plus JSON payload), always reads it fresh with
- * file_get_contents and serializes mutations with flock. Existing legacy files are migrated losslessly on the first
- * load.
+ * file_get_contents and serializes mutations with flock. Existing legacy files are read with the tokenizer, never
+ * included, and migrated losslessly on the first load.
  */
 final class GuardedArrayStore {
 
@@ -67,8 +67,8 @@ final class GuardedArrayStore {
 	/**
 	 * Loads the data, always fresh from disk and never through OPcache.
 	 *
-	 * Legacy files (var_export format up to 6.5.15) are detected, read once in an OPcache safe way and rewritten in the
-	 * guarded format right away. If the rewrite fails, the legacy data is returned anyway: stored data must never be lost.
+	 * Legacy files (var_export format up to 6.5.15) are detected, read once as data and rewritten in the guarded format
+	 * right away. If the rewrite fails, the legacy data is returned anyway: stored data must never be lost.
 	 *
 	 * @return array<mixed> Data (empty for a missing or broken file).
 	 */
@@ -199,31 +199,14 @@ final class GuardedArrayStore {
 	}
 
 	/**
-	 * Reads legacy var_export content in an OPcache safe way.
-	 *
-	 * Primary path: copy the raw content into a one-off temp file and include THAT file. No compiled OPcache entry exists
-	 * for the new file name, so this also works where opcache_invalidate is blocked by disable_functions. Fallback: include
-	 * the original after discarding its cache entry (when possible).
+	 * Reads legacy var_export content with the tokenizer (LegacyArrayLiteral), never with include, so a store file is
+	 * only ever read as data. OPcache plays no part.
 	 *
 	 * @param string $raw Raw legacy file content.
-	 * @return array<mixed>|null Data, or null when not readable.
+	 * @return array<mixed>|null Data, or null when the content is no literal array.
 	 */
 	private function read_legacy( string $raw ): ?array {
-		$tmp = $this->file_path . '.legacy-' . uniqid( '', true ) . '.php';
-
-		if ( @file_put_contents( $tmp, $raw ) !== false ) {
-			$data = @include $tmp;
-			$this->invalidate_opcache( $tmp );
-			@unlink( $tmp );
-			if ( is_array( $data ) ) {
-				return $data;
-			}
-		}
-
-		$this->invalidate_opcache( $this->file_path );
-		$data = @include $this->file_path;
-
-		return is_array( $data ) ? $data : null;
+		return LegacyArrayLiteral::parse( $raw );
 	}
 
 	/**

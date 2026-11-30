@@ -235,23 +235,24 @@ class DatabaseScanner {
 	 * @return array<int, object> Post rows (stdClass) in ascending ID order.
 	 */
 	public function fetch_posts_batch( $pattern_data, $after_id, $limit = 200 ) {
-		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- table names are wpdb properties, every value is bound through prepare()
-		$sql = $this->wpdb->prepare(
-			"SELECT ID, post_title, post_type, post_status, post_modified, post_content
-			FROM {$this->wpdb->posts}
-			WHERE ID > %d
-			AND post_content LIKE %s
-			AND post_type != 'oembed_cache'
-			AND post_status NOT IN ('trash', 'auto-draft')
-			ORDER BY ID ASC
-			LIMIT %d",
-			(int) $after_id,
-			'%' . $this->wpdb->esc_like( $pattern_data['pattern'] ) . '%',
-			(int) $limit
+		$wpdb = $this->wpdb;
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- table names are wpdb properties, every value is bound through prepare(); a scan reads the live rows, a cache would hide a change
+		$results = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT ID, post_title, post_type, post_status, post_modified, post_content
+				FROM {$wpdb->posts}
+				WHERE ID > %d
+				AND post_content LIKE %s
+				AND post_type != 'oembed_cache'
+				AND post_status NOT IN ('trash', 'auto-draft')
+				ORDER BY ID ASC
+				LIMIT %d",
+				(int) $after_id,
+				'%' . $wpdb->esc_like( $pattern_data['pattern'] ) . '%',
+				(int) $limit
+			)
 		);
-
-		$results = $this->wpdb->get_results( $sql );
-		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
 		return is_array( $results ) ? $results : array();
 	}
@@ -526,14 +527,37 @@ class DatabaseScanner {
 				if ( $code <= 0x20 || $code === 0x7f ) {
 					return '';
 				}
-				$char = $code <= 0x10ffff ? mb_chr( (int) $code, 'UTF-8' ) : false;
 
-				return $char === false ? "\u{FFFD}" : $char;
+				return $code <= 0x10ffff ? self::utf8_char( (int) $code ) : "\u{FFFD}";
 			},
 			$value
 		);
 
 		return str_replace( '\\', '/', (string) preg_replace( '/[\x00-\x20\x7f]+/', '', $value ) );
+	}
+
+	/**
+	 * The UTF-8 bytes of a code point, U+FFFD for a surrogate or a value past U+10FFFF; what mb_chr() returns, without
+	 * the mbstring extension (WordPress brings no mb_chr() before 7.1).
+	 *
+	 * @param int $code Code point.
+	 * @return string
+	 */
+	private static function utf8_char( int $code ): string {
+		if ( $code < 0 || $code > 0x10ffff || ( $code >= 0xd800 && $code <= 0xdfff ) ) {
+			return "\u{FFFD}";
+		}
+		if ( $code < 0x80 ) {
+			return chr( $code );
+		}
+		if ( $code < 0x800 ) {
+			return chr( 0xc0 | $code >> 6 ) . chr( 0x80 | $code & 0x3f );
+		}
+		if ( $code < 0x10000 ) {
+			return chr( 0xe0 | $code >> 12 ) . chr( 0x80 | $code >> 6 & 0x3f ) . chr( 0x80 | $code & 0x3f );
+		}
+
+		return chr( 0xf0 | $code >> 18 ) . chr( 0x80 | $code >> 12 & 0x3f ) . chr( 0x80 | $code >> 6 & 0x3f ) . chr( 0x80 | $code & 0x3f );
 	}
 
 	/**
@@ -878,36 +902,39 @@ class DatabaseScanner {
 	 * @return array<int, object> Option rows (stdClass) in ascending option_id order.
 	 */
 	public function fetch_options_batch( $pattern_data, $after_id, $limit = 500 ) {
+		$wpdb = $this->wpdb;
 		if ( ! empty( $pattern_data['name_check'] ) ) {
-			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- table names are wpdb properties, every value is bound through prepare()
-			$sql = $this->wpdb->prepare(
-				"SELECT option_id, option_name, option_value
-				FROM {$this->wpdb->options}
-				WHERE option_id > %d
-				AND option_name LIKE %s
-				ORDER BY option_id ASC
-				LIMIT %d",
-				(int) $after_id,
-				/** The % of a name pattern stay wildcards, only the literal parts (with their _) are escaped. */
-				'%' . implode( '%', array_map( array( $this->wpdb, 'esc_like' ), explode( '%', (string) $pattern_data['pattern'] ) ) ) . '%',
-				(int) $limit
+			// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- table names are wpdb properties, every value is bound through prepare(); a scan reads the live rows, a cache would hide a change
+			$results = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT option_id, option_name, option_value
+					FROM {$wpdb->options}
+					WHERE option_id > %d
+					AND option_name LIKE %s
+					ORDER BY option_id ASC
+					LIMIT %d",
+					(int) $after_id,
+					/** The % of a name pattern stay wildcards, only the literal parts (with their _) are escaped. */
+					'%' . implode( '%', array_map( array( $wpdb, 'esc_like' ), explode( '%', (string) $pattern_data['pattern'] ) ) ) . '%',
+					(int) $limit
+				)
 			);
 		} else {
-			$sql = $this->wpdb->prepare(
-				"SELECT option_id, option_name, option_value
-				FROM {$this->wpdb->options}
-				WHERE option_id > %d
-				AND option_value LIKE %s
-				ORDER BY option_id ASC
-				LIMIT %d",
-				(int) $after_id,
-				'%' . $this->wpdb->esc_like( $pattern_data['pattern'] ) . '%',
-				(int) $limit
+			$results = $wpdb->get_results(
+				$wpdb->prepare(
+					"SELECT option_id, option_name, option_value
+					FROM {$wpdb->options}
+					WHERE option_id > %d
+					AND option_value LIKE %s
+					ORDER BY option_id ASC
+					LIMIT %d",
+					(int) $after_id,
+					'%' . $wpdb->esc_like( $pattern_data['pattern'] ) . '%',
+					(int) $limit
+				)
 			);
 		}
-
-		$results = $this->wpdb->get_results( $sql );
-			// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
 		return is_array( $results ) ? $results : array();
 	}
@@ -1080,22 +1107,23 @@ class DatabaseScanner {
 
 		$date_threshold = date( 'Y-m-d H:i:s', strtotime( "-{$days} days" ) );
 
-		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared -- table names are wpdb properties, every value is bound through prepare()
-		$sql = $this->wpdb->prepare(
-			"SELECT u.ID, u.user_login, u.user_email, u.user_registered, u.display_name
-			FROM {$this->wpdb->users} u
-			INNER JOIN {$this->wpdb->usermeta} um ON u.ID = um.user_id
-			WHERE u.user_registered > %s
-			AND um.meta_key = %s
-			AND um.meta_value LIKE %s
-			LIMIT 100",
-			$date_threshold,
-			$this->wpdb->prefix . 'capabilities',
-			'%administrator%'
+		$wpdb = $this->wpdb;
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- table names are wpdb properties, every value is bound through prepare(); a scan reads the live rows, a cache would hide a change
+		$results = $wpdb->get_results(
+			$wpdb->prepare(
+				"SELECT u.ID, u.user_login, u.user_email, u.user_registered, u.display_name
+				FROM {$wpdb->users} u
+				INNER JOIN {$wpdb->usermeta} um ON u.ID = um.user_id
+				WHERE u.user_registered > %s
+				AND um.meta_key = %s
+				AND um.meta_value LIKE %s
+				LIMIT 100",
+				$date_threshold,
+				$wpdb->prefix . 'capabilities',
+				'%administrator%'
+			)
 		);
-
-		$results = $this->wpdb->get_results( $sql );
-		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQL.NotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
 
 		if ( ! empty( $results ) ) {
 			foreach ( $results as $user ) {

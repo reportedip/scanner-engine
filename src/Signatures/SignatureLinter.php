@@ -54,13 +54,12 @@ final class SignatureLinter {
 	/**
 	 * Layout of a shipped signature file: category, then the var_export of the encoded entries.
 	 */
-	private const FILE_TEMPLATE = <<<'TXT'
-<?php
+	private const FILE_TEMPLATE = '<?php
 /**
  * Bundled malware signatures of the category %s (patterns and descriptions base64 encoded).
  *
- * @package    ReportedIP\Scanner
- * @subpackage Engine\Data
+ * @package    ReportedIP\\Scanner
+ * @subpackage Engine\\Data
  * @author     Patrick Schlesinger <1@reportedip.com>
  * @copyright  2025-2026 Patrick Schlesinger
  * @license    GPL-2.0-or-later https://www.gnu.org/licenses/gpl-2.0.html
@@ -68,13 +67,12 @@ final class SignatureLinter {
  * @since      1.0.0
  */
 
-if (!defined('ABSPATH')) {
+if (!defined(\'ABSPATH\')) {
     exit;
 }
 
 return %s;
-
-TXT;
+';
 
 	/**
 	 * Lints every *.php file of a directory and checks the ids across the files.

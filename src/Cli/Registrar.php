@@ -70,7 +70,7 @@ final class Registrar {
 			return;
 		}
 
-		$commands = (array) apply_filters( self::COMMANDS_FILTER, self::commands() );
+		$commands = (array) apply_filters( 'reportedip_scanner_cli_commands', self::commands() );
 
 		foreach ( $commands as $sub => $class ) {
 			if ( ! is_string( $class ) || ! class_exists( $class ) ) {
