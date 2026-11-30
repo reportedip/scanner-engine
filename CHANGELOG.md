@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.0.4] - 2026-11-30
+
+### Fixed
+- A PHP file that only returns literal data, such as the `.l10n.php` translation files of WordPress and the asset manifests of build tools, is no longer reported as obfuscated for its long lines. Only a file that consists of `return`, one literal and `;` counts as data: strings, numbers, true, false, null, strings joined with a dot, and arrays of these. Any call (also of a string, a joined string, a parenthesised expression or an array), name, variable or interpolated string keeps the check. The file is read in place without the tokenizer, so its memory stays flat; a file with more than 200,000 separators keeps the check.
+- A file the scan dies on (memory, time, a fatal error) no longer stops the file scan for good: the chunk after a dead one saves its state before each file, and the next chunk skips the file it died on with the finding `scan_aborted` (high, mailed as unconfirmed, the scan status stays warning) and scans the rest. A death after the last file of such a chunk blames no file, and the checksum slugs the chunk found missing survive its death.
+- A signature is checked at its first 25 hits without building the list of all hits: 5 MB of a short pattern needed several hundred MB (272 MB on PHP 8.4, 440 MB on 7.4) and now about 5 MB.
+- Files up to 128 KB, instead of 512 KB, are tokenized for the comment and string ranges of the signature check; larger files go to the lexer. A file of short tokens costs up to 35 MB at 128 KB (the measured worst case), where 512 KB could kill a chunk on a host with 128M.
+- On PHP 7, an attribute `#[...]` is no longer taken for a comment by the signature check, so a call behind it on the same line is checked.
+
+### Changed
+- `doctor` names a cloud verifier as AI-assisted verification by the central service.
+- Without a verdict service, a database finding with a high or critical pattern hit (not `recent_admin`) is marked `unknown` like a strong file signature, so the alert mail names it.
+
 ## [1.0.3] - 2026-11-29
 
 ### Fixed

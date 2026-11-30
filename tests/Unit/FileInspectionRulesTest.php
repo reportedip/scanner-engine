@@ -651,6 +651,178 @@ echo 1;
 	}
 
 	/**
+	 * A PHP file that only returns literal data (the .l10n.php translation files of WordPress, the asset manifests of build
+	 * tools) runs no code, so its long lines are no obfuscation. A data file with a single call (also of a string, a joined
+	 * string, a parenthesised expression or an array), a name, a variable or an interpolated string in it is code again and
+	 * stays a finding.
+	 *
+	 * @return void
+	 */
+	public function test_literal_data_files_are_no_obfuscation(): void {
+		$long   = str_repeat( 'A', 6000 );
+		$engine = new ScannerEngine(
+			$this->fakeSignatureDb( array() ),
+			$this->fakeWhitelistManager( array() )
+		);
+		$data   = array(
+			'plugin-de_DE.l10n.php' => "<?php\nreturn ['domain'=>'plugin','plural-forms'=>'nplurals=2;','messages'=>['Hello'=>'" . $long . "','%s file'=>'%s Datei' . \"\\0\" . '%s Dateien']];\n",
+			'assets.php'            => "<?php return array('dependencies' => array('wp-i18n'), 'version' => '" . $long . "', 'flag' => true, 'none' => null, 'n' => -1.5);",
+			'manifest.asset.php'    => "<?php\nreturn array( /* generated */\n\t'dependencies' => array(),\n\t'version' => '" . $long . "',\n\t'nested' => [ [ 1, +2, 'x' . 'y', ], ],\n);\n?>\n",
+		);
+		foreach ( $data as $name => $content ) {
+			self::assertSame( array(), $engine->scan_single_file( $this->createFile( $name, $content ), array( 'sensitivity' => 'standard' ) )['matches'], $name );
+		}
+
+		$code = array(
+			'call.l10n.php'   => "<?php\nreturn ['messages'=>['Hello'=>base64_decode('" . $long . "')]];\n",
+			'var.l10n.php'    => "<?php\nreturn ['messages'=>['Hello'=>\$x . '" . $long . "']];\n",
+			'interp.l10n.php' => "<?php\nreturn ['messages'=>['Hello'=>\"{\$x}" . $long . "\"]];\n",
+			'tail.l10n.php'   => "<?php\nreturn ['a'=>'" . $long . "'];\n?>\n<b>x</b>",
+			'dropper.php'     => "<?php return ('file_put_contents')('x.php', ('base64_decode')('" . $long . "'));",
+			'string-call.php' => "<?php return ['a' => '" . $long . "', 'b' => 'system'('id')];",
+			'joined-call.php' => "<?php return ['a' => '" . $long . "', 'b' => ('sys'.'tem')('id')];",
+			'array-call.php'  => "<?php return ['Foo','bar']('" . $long . "');",
+			'name.php'        => "<?php return ['a' => PHP_EOL . '" . $long . "'];",
+			'two.php'         => "<?php return ['a' => '" . $long . "']; system('id');",
+			'deep.php'        => '<?php return ' . str_repeat( '[', 40 ) . "'" . $long . "'" . str_repeat( ']', 40 ) . ';',
+			'attribute.php'   => "<?php return ['a' => '" . $long . "', #[A] fn() => 0, 'b' => system(\$_GET['c']),\n'c' => 1];",
+			'heredoc.php'     => "<?php return ['a' => <<<X\n" . $long . "\nX\n];",
+			'dollar.php'      => "<?php return ['a' => '" . $long . "', 'b' => \"\$x\"];",
+		);
+		foreach ( $code as $name => $content ) {
+			$matches = $engine->scan_single_file( $this->createFile( $name, $content ), array( 'sensitivity' => 'standard' ) )['matches'];
+			self::assertContains( 'long_line_obfuscation', array_column( $matches, 'type' ), $name );
+		}
+	}
+
+	/**
+	 * A file of short tokens is read in flat memory: the literal check uses no token array, so a 5 MB file of a million
+	 * separators (which the file size limit allows) cannot exhaust a chunk. Above 200,000 separators the file is no data
+	 * file and its long line stays a finding. Measured in a child process with memory_limit=64M.
+	 *
+	 * @return void
+	 */
+	public function test_a_large_literal_file_is_read_in_flat_memory(): void {
+		$script = $this->createFile(
+			'probe.php',
+			"<?php\ndefine( 'ABSPATH', " . var_export( $this->tmpDir . '/', true ) . " );\nrequire " . var_export( dirname( __DIR__, 2 ) . '/vendor/autoload.php', true ) . ";\n" .
+			"\$check = new ReflectionMethod( ReportedIP\\Scanner\\Engine\\Scanner\\ScannerEngine::class, 'is_literal_data_file' );\n\$check->setAccessible( true );\n" .
+			"\$engine = ( new ReflectionClass( ReportedIP\\Scanner\\Engine\\Scanner\\ScannerEngine::class ) )->newInstanceWithoutConstructor();\n" .
+			"\$base = memory_get_usage();\n" .
+			"foreach ( array( '<?php return [' . str_repeat( '1,', 2621440 ) . '1];', '<?php return [' . str_repeat( '1,', 150000 ) . '1];', \"<?php return ['\" . str_repeat( 'x', 5242880 ) . \"'];\" ) as \$content ) {\n" .
+			"\techo \$check->invoke( \$engine, \$content ) ? 'data ' : 'code ';\n\tunset( \$content );\n}\n" .
+			"echo (int) ( ( memory_get_peak_usage() - \$base ) / 1048576 );\n"
+		);
+
+		$output = array();
+		exec( escapeshellarg( PHP_BINARY ) . ' -d memory_limit=64M ' . escapeshellarg( $script ) . ' 2>&1', $output, $code );
+
+		self::assertSame( 0, $code, implode( "\n", $output ) );
+		$parts = explode( ' ', (string) end( $output ) );
+		self::assertSame( array( 'code', 'data', 'data' ), array_slice( $parts, 0, 3 ), '5 MB of separators is code, 150,000 are data, one 5 MB string is data' );
+		self::assertLessThan( 24, (int) $parts[3], 'peak growth in MB beyond the file contents of the loop' );
+
+		$engine  = new ScannerEngine( $this->fakeSignatureDb( array() ), $this->fakeWhitelistManager( array() ) );
+		$matches = $engine->scan_single_file( $this->createFile( 'huge.l10n.php', '<?php return [' . str_repeat( '1,', 2621440 ) . '1];' ), array( 'sensitivity' => 'standard' ) )['matches'];
+		self::assertSame( array( 'long_line_obfuscation' ), array_column( $matches, 'type' ), 'not exempt above the budget' );
+	}
+
+	/**
+	 * A signature is checked at its first 25 hits, as before: 24 hits in comments and the 25th in code is a finding, 25 in
+	 * comments and the 26th in code is none; a raw signature takes its first hit, a whitelisted one none.
+	 *
+	 * @return void
+	 */
+	public function test_a_signature_checks_its_first_25_hits(): void {
+		$engine = new ScannerEngine(
+			$this->fakeSignatureDb(
+				array(
+					array(
+						'id'          => 'php_marker_call',
+						'pattern'     => 'marker_call\(',
+						'severity'    => 'high',
+						'description' => 'Marker',
+					),
+				)
+			),
+			$this->fakeWhitelistManager( array() )
+		);
+		$file   = static fn( int $hidden ): string => "<?php\n" . str_repeat( "// marker_call(\n", $hidden ) . "marker_call( 1 );\n";
+
+		$hit = $engine->check_signatures( (string) file_get_contents( $this->createFile( 'h24.php', $file( 24 ) ) ), $this->tmpDir . '/h24.php', array( 'sensitivity' => 'standard' ) );
+		self::assertSame( array( 'php_marker_call' ), array_column( $hit, 'type' ) );
+		self::assertSame( 26, $hit[0]['line'], 'the hit in code below 24 comment lines' );
+
+		self::assertSame( array(), $engine->check_signatures( $file( 25 ), $this->tmpDir . '/h25.php', array( 'sensitivity' => 'standard' ) ), 'the 26th hit is not read' );
+	}
+
+	/**
+	 * Five MB of one short pattern are a million hits; the check reads at most 25 of them, so it stays flat in memory,
+	 * where preg_match_all() built the whole list (about 266 MB on PHP 8.4, 435 MB on 7.4). A 512 KB file of comment lines,
+	 * which the tokenizer read up to fix round 3 (about 92 MB), now goes to the lexer. Measured in a child process with
+	 * memory_limit=64M.
+	 *
+	 * @return void
+	 */
+	public function test_signature_and_tokenizer_memory_stay_bounded(): void {
+		$script = $this->createFile(
+			'probe-signatures.php',
+			"<?php\ndefine( 'ABSPATH', " . var_export( $this->tmpDir . '/', true ) . " );\nrequire " . var_export( dirname( __DIR__, 2 ) . '/vendor/autoload.php', true ) . ";\n" .
+			"\$db = new class() {\n" .
+			"\tpublic function get_signatures_by_min_severity( \$min ) { return \$this->get_all_signatures(); }\n" .
+			"\tpublic function get_all_signatures() { return array( array( 'id' => 'php_short', 'pattern' => 'ZXhlY', 'severity' => 'high', 'description' => 'Short' ) ); }\n" .
+			"};\n" .
+			"\$engine = ( new ReflectionClass( ReportedIP\\Scanner\\Engine\\Scanner\\ScannerEngine::class ) )->newInstanceWithoutConstructor();\n" .
+			"\$db_prop = new ReflectionProperty( \$engine, 'signature_db' );\n\$db_prop->setAccessible( true );\n\$db_prop->setValue( \$engine, \$db );\n" .
+			"\$safe = new ReflectionMethod( \$engine, 'is_match_in_safe_context' );\n\$safe->setAccessible( true );\n" .
+			"\$content = '<?php ' . str_repeat( 'ZXhlY', 1048576 );\n" .
+			"\$base = memory_get_usage();\n" .
+			"\$hits = \$engine->check_signatures( \$content, 'x.php', array( 'sensitivity' => 'all' ) );\n" .
+			"\$signatures = (int) ( ( memory_get_peak_usage() - \$base ) / 1048576 );\n" .
+			"unset( \$content );\n" .
+			"\$tokens = \"<?php\\n\" . str_repeat( \"#\\n\", 262140 );\n" .
+			"\$base = memory_get_usage();\n" .
+			"\$safe->invoke( \$engine, \$tokens, 10, 'x' );\n" .
+			"echo count( \$hits ), ' ', \$signatures, ' ', (int) ( ( memory_get_peak_usage() - \$base ) / 1048576 );\n"
+		);
+
+		$output = array();
+		exec( escapeshellarg( PHP_BINARY ) . ' -d memory_limit=64M ' . escapeshellarg( $script ) . ' 2>&1', $output, $code );
+
+		self::assertSame( 0, $code, implode( "\n", $output ) );
+		list( $hits, $signatures, $tokens ) = array_map( 'intval', explode( ' ', (string) end( $output ) ) );
+		self::assertSame( 1, $hits, 'the short signature still hits' );
+		self::assertLessThan( 8, $signatures, 'MB for the signature check of 5 MB of hits' );
+		self::assertLessThan( 40, $tokens, 'MB for the comment and string ranges of a 512 KB file of comment lines' );
+	}
+
+	/**
+	 * PHP 7 tokenizes an attribute `#[...]` as a comment up to the line end, PHP 8 runs what follows. The comment and string
+	 * ranges of the signature check therefore skip such a comment, so a call behind it stays in code on PHP 7 as well. The
+	 * token stream below is what PHP 7.4 returns for `<?php $x = [#[A] fn() => 0, system($_GET['c'])];`.
+	 *
+	 * @return void
+	 */
+	public function test_an_attribute_is_no_safe_comment_on_php_7(): void {
+		$ranges = new \ReflectionMethod( ScannerEngine::class, 'ranges_of_tokens' );
+		$ranges->setAccessible( true );
+		$php74  = array(
+			array( T_OPEN_TAG, '<?php ', 1 ),
+			array( T_VARIABLE, '$x', 1 ),
+			array( T_WHITESPACE, ' ', 1 ),
+			'=',
+			array( T_WHITESPACE, ' ', 1 ),
+			'[',
+			array( T_COMMENT, "#[A] fn() => 0, system(\$_GET['c'])];", 1 ),
+		);
+
+		self::assertSame( array(), $ranges->invoke( null, $php74 ), 'the attribute line is code' );
+
+		$php74[6] = array( T_COMMENT, '# a note', 1 );
+		self::assertSame( array( 12, 20 ), $ranges->invoke( null, $php74 ), 'a plain # comment stays a safe range' );
+	}
+
+	/**
 	 * Several categories escalate one level each.
 	 *
 	 * @return void

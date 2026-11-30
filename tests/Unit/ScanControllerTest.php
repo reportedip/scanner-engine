@@ -370,12 +370,11 @@ final class ScanControllerTest extends TestCase {
 	}
 
 	/**
-	 * A chunk that dies schedules its successor before the work, and the fourth attempt after three dead ones closes the
-	 * scan as timeout instead of retrying every minute.
+	 * Lets get_option() and update_option() keep their values for the test, as the dead-chunk count needs.
 	 *
 	 * @return void
 	 */
-	public function test_dead_chunks_keep_a_successor_and_end_as_timeout(): void {
+	private function persistentOptions(): void {
 		$options = array();
 		Functions\when( 'get_option' )->alias(
 			static function ( string $name, $fallback = false ) use ( &$options ) {
@@ -388,18 +387,26 @@ final class ScanControllerTest extends TestCase {
 				return true;
 			}
 		);
+	}
+
+	/**
+	 * A chunk that dies schedules its successor before the work, and the fourth attempt after three dead ones closes the
+	 * scan as timeout instead of retrying every minute. Shown with the database scan, whose phases have no file to skip.
+	 *
+	 * @return void
+	 */
+	public function test_dead_chunks_keep_a_successor_and_end_as_timeout(): void {
+		$this->persistentOptions();
 		Functions\expect( 'wp_schedule_single_event' )
 			->times( 3 )
-			->with( \Mockery::type( 'int' ), 'test_scan_chunk', array( 'scan_dies' ) )
+			->with( \Mockery::type( 'int' ), 'test_db_scan_chunk', array( 'db_dies' ) )
 			->andReturn( true );
 
-		$scanState      = $this->scanState();
-		$state          = $scanState->createFileState( 'scan_dies', 'cron', array() );
-		$state['phase'] = 'scanning';
-		$scanState->saveState( ScanState::KIND_FILE, $state );
-		$scanState->saveQueue( $this->createScanFiles( 1 ) );
+		$scanState = $this->scanState();
+		$state     = $scanState->createDbState( 'db_dies', 'cron', array( 'check_posts' => true ) );
+		$scanState->saveState( ScanState::KIND_DB, $state );
 
-		$engine     = new class() {
+		$dbScanner  = new class() {
 			/** @var array<string, mixed>|null */
 			public $persisted = null;
 
@@ -409,7 +416,7 @@ final class ScanControllerTest extends TestCase {
 			 * @return array<string, mixed>
 			 * @throws \RuntimeException Always.
 			 */
-			public function scan_single_file(): array {
+			public function get_post_patterns(): array {
 				throw new \RuntimeException( 'killed' );
 			}
 
@@ -420,23 +427,294 @@ final class ScanControllerTest extends TestCase {
 				$this->persisted = $result;
 			}
 		};
-		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState );
+		$controller = new ScanController( $this->fakeEngine(), $dbScanner, $this->fakeWhitelistManager(), $scanState );
 
 		for ( $attempt = 1; $attempt <= 3; $attempt++ ) {
 			try {
-				$controller->runChunk( ScanState::KIND_FILE, 'scan_dies' );
+				$controller->runChunk( ScanState::KIND_DB, 'db_dies' );
 				self::fail( 'the chunk should have died' );
 			} catch ( \RuntimeException $error ) {
 				self::assertSame( 'killed', $error->getMessage() );
 			}
 		}
-		self::assertNull( $engine->persisted );
+		self::assertNull( $dbScanner->persisted );
 
-		$controller->runChunk( ScanState::KIND_FILE, 'scan_dies' );
+		$controller->runChunk( ScanState::KIND_DB, 'db_dies' );
+
+		self::assertIsArray( $dbScanner->persisted );
+		self::assertSame( 'timeout', $dbScanner->persisted['status'] );
+		self::assertNull( $scanState->loadState( ScanState::KIND_DB ) );
+	}
+
+	/**
+	 * A file that kills the chunk (here an exception, on a host a fatal for memory or time) cannot pin the scan: the chunk
+	 * after a death saves the state before each file, so the file it dies on is known, and the next chunk skips that file
+	 * with the finding scan_aborted and scans the rest.
+	 *
+	 * @return void
+	 */
+	public function test_a_file_that_kills_the_chunk_is_skipped_with_a_finding(): void {
+		$this->persistentOptions();
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+		Functions\when( 'wp_normalize_path' )->alias( static fn( string $path ): string => str_replace( '\\', '/', $path ) );
+
+		$scanState      = $this->scanState();
+		$files          = $this->createScanFiles( 3 );
+		$state          = $scanState->createFileState( 'scan_killer', 'cron', array( 'max_file_size' => 5 * 1024 * 1024 ) );
+		$state['phase'] = 'scanning';
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+		$scanState->saveQueue( $files );
+
+		$engine     = new class( $files[1] ) {
+			/** @var array<int, string> */
+			public $scanned = array();
+
+			/**
+			 * Builds the double.
+			 *
+			 * @param string $killer The file that kills every chunk.
+			 */
+			public function __construct( private string $killer ) {
+			}
+
+			/**
+			 * Dies on the killer file like a chunk the host ends, scans every other file clean.
+			 *
+			 * @return array<string, mixed>
+			 * @throws \RuntimeException On the killer file.
+			 */
+			public function scan_single_file( string $file, array $options = array() ): array {
+				if ( $file === $this->killer ) {
+					throw new \RuntimeException( 'killed' );
+				}
+				$this->scanned[] = $file;
+
+				return array(
+					'file'    => basename( $file ),
+					'matches' => array(),
+					'hash'    => md5( $file ),
+				);
+			}
+
+			/**
+			 * Records nothing.
+			 */
+			public function persist_scan_result( array $result ): void {
+			}
+		};
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState );
+
+		foreach ( array( 'first chunk', 'careful chunk' ) as $chunk ) {
+			try {
+				$controller->runChunk( ScanState::KIND_FILE, 'scan_killer' );
+				self::fail( 'the ' . $chunk . ' should have died' );
+			} catch ( \RuntimeException $error ) {
+				self::assertSame( 'killed', $error->getMessage() );
+			}
+		}
+		$died = $scanState->loadState( ScanState::KIND_FILE );
+		self::assertIsArray( $died );
+		self::assertSame( 1, $died['pending_file'], 'the careful chunk saved the file it died on' );
+
+		Filters\expectApplied( 'reportedip_scanner_chunk_budget' )->andReturn( 0 );
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_killer' );
+
+		$after = $scanState->loadState( ScanState::KIND_FILE );
+		self::assertIsArray( $after );
+		self::assertArrayNotHasKey( 'pending_file', $after );
+		self::assertSame( 3, $after['cursor'], 'the killer is skipped and the file behind it scanned' );
+		self::assertSame( array( $files[0], $files[0], $files[2] ), $engine->scanned );
+		$skipped = $after['suspicious_files'][0];
+		self::assertSame( 'scan_aborted', $skipped['matches'][0]['type'] );
+		self::assertSame( 'high', $skipped['matches'][0]['severity'] );
+		self::assertSame( md5_file( $files[1] ), $skipped['hash'] );
+		self::assertStringEndsWith( 'file-1.php', $skipped['file'] );
+	}
+
+	/**
+	 * A careful chunk that scanned its last file and dies later (here in verifying, where the checksum and verdict calls
+	 * run) blames no file: it saves once more after the loop without pending_file, so two deaths in verifying never turn
+	 * the last file into scan_aborted.
+	 *
+	 * @return void
+	 */
+	public function test_a_death_after_the_files_blames_no_file(): void {
+		$this->persistentOptions();
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+		Functions\when( 'wp_normalize_path' )->alias( static fn( string $path ): string => str_replace( '\\', '/', $path ) );
+
+		$scanState      = $this->scanState();
+		$files          = $this->createScanFiles( 2 );
+		$state          = $scanState->createFileState( 'scan_verify_dies', 'cron', array( 'max_file_size' => 5 * 1024 * 1024 ) );
+		$state['phase'] = 'scanning';
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+		$scanState->saveQueue( $files );
+
+		$verifier   = new class() implements \ReportedIP\Scanner\Engine\Contracts\VerifierInterface {
+			/** @var int */
+			public $calls = 0;
+
+			/**
+			 * Always ready.
+			 */
+			public function isReady(): bool {
+				return true;
+			}
+
+			/**
+			 * No reason to refuse.
+			 */
+			public function readinessMessage(): string {
+				return '';
+			}
+
+			/**
+			 * Dies twice like a chunk the host kills during the verdict calls.
+			 *
+			 * @param array<string, mixed> $state State.
+			 * @return array<string, mixed>
+			 * @throws \RuntimeException The first two times.
+			 */
+			public function lookupVerdicts( array $state ): array {
+				if ( ++$this->calls <= 2 ) {
+					throw new \RuntimeException( 'killed' );
+				}
+				return $state;
+			}
+
+			/**
+			 * Leaves the file findings as they are.
+			 *
+			 * @param array<string, mixed> $state State.
+			 * @return array<string, mixed>
+			 */
+			public function verifyFileFindings( array $state ): array {
+				return $state;
+			}
+
+			/**
+			 * Leaves the database findings as they are.
+			 *
+			 * @param array<string, mixed> $state State.
+			 * @return array<string, mixed>
+			 */
+			public function verifyDbFindings( array $state ): array {
+				return $state;
+			}
+		};
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState, null, $verifier );
+
+		foreach ( array( 'first chunk', 'careful chunk' ) as $chunk ) {
+			try {
+				$controller->runChunk( ScanState::KIND_FILE, 'scan_verify_dies' );
+				self::fail( 'the ' . $chunk . ' should have died' );
+			} catch ( \RuntimeException $error ) {
+				self::assertSame( 'killed', $error->getMessage() );
+			}
+		}
+		$died = $scanState->loadState( ScanState::KIND_FILE );
+		self::assertIsArray( $died );
+		self::assertArrayNotHasKey( 'pending_file', $died, 'the careful chunk cleared the mark after its last file' );
+		self::assertSame( 'verifying', $died['phase'] );
+
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_verify_dies' );
 
 		self::assertIsArray( $engine->persisted );
-		self::assertSame( 'timeout', $engine->persisted['status'] );
-		self::assertNull( $scanState->loadState( ScanState::KIND_FILE ) );
+		self::assertNotContains( 'scan_aborted', array_column( array_merge( ...array_column( (array) ( $engine->persisted['suspicious_files'] ?? array() ), 'matches' ) ?: array( array() ) ), 'type' ) );
+		self::assertSame( array( $files[0], $files[1], $files[0], $files[1] ), $engine->scanned, 'each chunk scanned both files, none was skipped' );
+	}
+
+	/**
+	 * The checksum slugs a careful chunk found missing before it died survive in its saves, so the files of that package
+	 * still get the checksum relief after the skip.
+	 *
+	 * @return void
+	 */
+	public function test_pending_checksum_slugs_survive_a_careful_death(): void {
+		$this->persistentOptions();
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+		Functions\when( 'wp_normalize_path' )->alias( static fn( string $path ): string => str_replace( '\\', '/', $path ) );
+
+		$scanState      = $this->scanState();
+		$files          = $this->createScanFiles( 3 );
+		$state          = $scanState->createFileState( 'scan_slugs', 'cron', array( 'max_file_size' => 5 * 1024 * 1024 ) );
+		$state['phase'] = 'scanning';
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+		$scanState->saveQueue( $files );
+
+		$whitelist  = new class() {
+			/** @var array<int, string> */
+			public $pending = array();
+
+			/**
+			 * Ignores the fetching switch.
+			 */
+			public function set_checksum_fetching( bool $enabled ): void {
+			}
+
+			/** @return array<int, string> */
+			public function get_pending_checksum_slugs(): array {
+				return $this->pending;
+			}
+		};
+		$engine     = new class( $files[1], $whitelist ) {
+			/**
+			 * Builds the double.
+			 *
+			 * @param string $killer    File that kills every chunk.
+			 * @param object $whitelist Whitelist double that records a missing checksum per scanned file.
+			 */
+			public function __construct( private string $killer, private object $whitelist ) {
+			}
+
+			/**
+			 * The first file misses the checksums of plugin:alpha; the killer dies.
+			 *
+			 * @return array<string, mixed>
+			 * @throws \RuntimeException On the killer file.
+			 */
+			public function scan_single_file( string $file, array $options = array() ): array {
+				if ( $file === $this->killer ) {
+					throw new \RuntimeException( 'killed' );
+				}
+				$this->whitelist->pending = array( 'plugin:alpha' );
+
+				return array(
+					'file'    => basename( $file ),
+					'matches' => array(),
+					'hash'    => md5( $file ),
+				);
+			}
+
+			/**
+			 * Records nothing.
+			 */
+			public function persist_scan_result( array $result ): void {
+			}
+		};
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $whitelist, $scanState );
+
+		foreach ( array( 'first chunk', 'careful chunk' ) as $chunk ) {
+			try {
+				$controller->runChunk( ScanState::KIND_FILE, 'scan_slugs' );
+				self::fail( 'the ' . $chunk . ' should have died' );
+			} catch ( \RuntimeException $error ) {
+				self::assertSame( 'killed', $error->getMessage() );
+			}
+		}
+		$died = $scanState->loadState( ScanState::KIND_FILE );
+		self::assertIsArray( $died );
+		self::assertSame( array( 'plugin:alpha' ), $died['checksum_slugs_pending'], 'the careful save kept the slug of the first file' );
+
+		$whitelist->pending = array();
+		Filters\expectApplied( 'reportedip_scanner_chunk_budget' )->andReturn( 0 );
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_slugs' );
+
+		$after = $scanState->loadState( ScanState::KIND_FILE );
+		self::assertIsArray( $after );
+		self::assertSame( 'scan_aborted', $after['suspicious_files'][0]['matches'][0]['type'] );
+		self::assertContains( 'plugin:alpha', $after['checksum_slugs_pending'] );
 	}
 
 	/**

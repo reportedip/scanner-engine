@@ -117,6 +117,12 @@ class ScanController {
 	private $queueCache;
 
 	/**
+	 * @var bool Whether the chunk before this one died: then the state is saved before each file, so a file that kills the
+	 *           chunk again is known and skipped by the next chunk.
+	 */
+	private $carefulChunk = false;
+
+	/**
 	 * @var int Checksum HTTP calls already made in the running chunk
 	 */
 	private $checksumFetchesThisChunk = 0;
@@ -416,7 +422,9 @@ class ScanController {
 			 * A chunk killed by the host (wall clock, memory, a foreign fatal) saves nothing. Its successor is planned before the
 			 * work, and after MAX_DEAD_CHUNKS such deaths in a row the scan ends as timeout instead of retrying for ever.
 			 */
-			if ( $this->scanState->markChunkStarted( $kind, $scanId ) > self::MAX_DEAD_CHUNKS ) {
+			$started            = $this->scanState->markChunkStarted( $kind, $scanId );
+			$this->carefulChunk = $started > 1;
+			if ( $started > self::MAX_DEAD_CHUNKS ) {
 				Runtime::host()->log( 'Malware scanner: ' . $kind . ' scan ' . $scanId . ' ended as timeout, its last ' . self::MAX_DEAD_CHUNKS . ' chunks died.', 'warning' );
 				if ( $kind === ScanState::KIND_FILE ) {
 					$this->finalizeFileScan( $state, true, false );
@@ -703,6 +711,19 @@ class ScanController {
 		try {
 			while ( $cursor < $total ) {
 				$file = $queue[ $cursor ];
+				if ( ( $state['pending_file'] ?? null ) === $cursor ) {
+					/** The chunk before died on this file: skip it with a finding instead of dying on it again. */
+					unset( $state['pending_file'] );
+					++$cursor;
+					$state['suspicious_files'][] = FindingShape::unscannedFile( (string) $file );
+					Runtime::host()->log( 'Malware scanner: skipped ' . (string) $file . ', the scan stopped on it.', 'warning' );
+					continue;
+				}
+				if ( $this->carefulChunk ) {
+					$state['cursor']       = $cursor;
+					$state['pending_file'] = $cursor;
+					$this->scanState->saveState( ScanState::KIND_FILE, $this->withPendingChecksumSlugs( $state ) );
+				}
 				++$cursor;
 
 				if ( is_string( $file ) && file_exists( $file ) && is_readable( $file ) ) {
@@ -727,6 +748,7 @@ class ScanController {
 						$state['suspicious_files'][] = $result;
 					}
 				}
+				unset( $state['pending_file'] );
 
 				if ( microtime( true ) >= $deadline ) {
 					break;
@@ -747,6 +769,28 @@ class ScanController {
 
 		if ( $cursor >= $total ) {
 			$state['phase'] = 'verifying';
+		}
+
+		if ( $this->carefulChunk ) {
+			/** No file is open any more: a death later in this chunk (verifying) must not blame the last file. */
+			unset( $state['pending_file'] );
+			$this->scanState->saveState( ScanState::KIND_FILE, $state );
+		}
+
+		return $state;
+	}
+
+	/**
+	 * The state with the checksum slugs this chunk found missing so far, as the end of the scanning loop merges them, so a
+	 * careful save that the chunk does not survive keeps them.
+	 *
+	 * @param array<string, mixed> $state State.
+	 * @return array<string, mixed>
+	 */
+	private function withPendingChecksumSlugs( array $state ): array {
+		if ( $this->whitelistManager !== null ) {
+			$known                           = is_array( $state['checksum_slugs_pending'] ?? null ) ? $state['checksum_slugs_pending'] : array();
+			$state['checksum_slugs_pending'] = array_values( array_unique( array_merge( $known, $this->whitelistManager->get_pending_checksum_slugs() ) ) );
 		}
 
 		return $state;

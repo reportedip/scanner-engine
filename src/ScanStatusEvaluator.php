@@ -33,7 +33,7 @@ final class ScanStatusEvaluator {
 	 *
 	 * @var array<int, string>
 	 */
-	public const FILE_HEURISTIC_TYPES = array( 'long_line_obfuscation', 'binary_string', 'php_in_uploads', 'stealth_marker_file', 'timestamp_folder', 'wp_config_in_extension' );
+	public const FILE_HEURISTIC_TYPES = array( 'long_line_obfuscation', 'binary_string', 'php_in_uploads', 'stealth_marker_file', 'timestamp_folder', 'wp_config_in_extension', 'scan_aborted' );
 
 	/**
 	 * Heuristic finding types of the DB scan: a new admin is an indicator, no proof of malware.

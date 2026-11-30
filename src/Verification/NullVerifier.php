@@ -22,9 +22,10 @@ use ReportedIP\Scanner\Engine\ScanStatusEvaluator;
  * Always ready and asks nobody.
  *
  * A file finding with a real signature hit of severity high or critical gets verify_status 'unknown': no verdict, judged
- * by the signature alone, so it counts as confirmed and is mailed. Every other finding without a status becomes
- * unverified and waits for the digest, and so does a strong hit the controller tagged checksums_unavailable (its
- * package checksums did not arrive and could have cleared it).
+ * by the signature alone, so it counts as confirmed and is mailed. So does a file the scan stopped on (scan_aborted):
+ * it stays a heuristic for the status, but is mailed as unconfirmed, because it can hide a hit. Every other finding
+ * without a status becomes unverified and waits for the digest, and so does a strong hit the controller tagged
+ * checksums_unavailable (its package checksums did not arrive and could have cleared it).
  */
 final class NullVerifier implements VerifierInterface {
 
@@ -71,7 +72,8 @@ final class NullVerifier implements VerifierInterface {
 	}
 
 	/**
-	 * Marks the database findings of every category as unverified.
+	 * Marks the database findings of every category unknown when a pattern hit high or critical carries them, unverified
+	 * otherwise. The heuristic recent_admin stays unverified.
 	 *
 	 * @param array<string, mixed> $state Database scan state.
 	 * @return array<string, mixed>
@@ -92,19 +94,31 @@ final class NullVerifier implements VerifierInterface {
 	 * Sets verify_status on every finding that has no status yet.
 	 *
 	 * @param array<int|string, mixed> $findings   Findings.
-	 * @param bool                     $signatures Whether a signature hit high or critical makes a file finding unknown.
+	 * @param bool                     $signatures True for file findings (signature rule), false for database findings.
 	 * @return array<int|string, mixed>
 	 */
 	private function markUnverified( array $findings, bool $signatures ): array {
 		foreach ( $findings as $index => $finding ) {
 			if ( is_array( $finding ) && ! isset( $finding['verify_status'] ) ) {
-				$findings[ $index ]['verify_status'] = $signatures && $this->hasStrongSignature( $finding ) && ( $finding['verify_reason'] ?? '' ) !== 'checksums_unavailable'
-					? 'unknown'
-					: ScanStatusEvaluator::VERIFY_UNVERIFIED;
+				$strong                              = $signatures
+					? $this->hasStrongSignature( $finding ) && ( $finding['verify_reason'] ?? '' ) !== 'checksums_unavailable'
+					: $this->isStrongDbFinding( $finding );
+				$findings[ $index ]['verify_status'] = $strong ? 'unknown' : ScanStatusEvaluator::VERIFY_UNVERIFIED;
 			}
 		}
 
 		return $findings;
+	}
+
+	/**
+	 * Whether a database finding is a pattern hit with severity high or critical, not the heuristic recent_admin.
+	 *
+	 * @param array<string, mixed> $finding Database finding.
+	 * @return bool
+	 */
+	private function isStrongDbFinding( array $finding ): bool {
+		return in_array( $finding['severity'] ?? '', array( 'high', 'critical' ), true )
+			&& ! in_array( (string) ( $finding['type'] ?? '' ), ScanStatusEvaluator::DB_HEURISTIC_TYPES, true );
 	}
 
 	/**
@@ -117,8 +131,7 @@ final class NullVerifier implements VerifierInterface {
 		foreach ( (array) ( $file['matches'] ?? array() ) as $match ) {
 			$type = is_array( $match ) ? (string) ( $match['type'] ?? '' ) : '';
 			if (
-				$type !== ''
-				&& ! in_array( $type, ScanStatusEvaluator::FILE_HEURISTIC_TYPES, true )
+				( $type === 'scan_aborted' || ( $type !== '' && ! in_array( $type, ScanStatusEvaluator::FILE_HEURISTIC_TYPES, true ) ) )
 				&& in_array( $match['severity'] ?? '', array( 'high', 'critical' ), true )
 			) {
 				return true;

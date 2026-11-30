@@ -311,7 +311,7 @@ final class Doctor {
 		return self::row(
 			'verifier',
 			'ok',
-			$mode === 'local' ? __( 'local, no central verdicts, signature hits high or critical are mailed', 'reportedip-malware-scanner' ) : __( 'cloud, findings are verified by the central service', 'reportedip-malware-scanner' )
+			$mode === 'local' ? __( 'local, no central verdicts, signature hits high or critical are mailed', 'reportedip-malware-scanner' ) : __( 'cloud, AI-assisted verification by the central service', 'reportedip-malware-scanner' )
 		);
 	}
 

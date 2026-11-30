@@ -54,6 +54,37 @@ final class FindingShape {
 	}
 
 	/**
+	 * Result of a file the scan stopped on (the chunk died while checking it), so the scan goes on without it: one match
+	 * of type scan_aborted, high, with the hash for the verdict lookup. A file can be built to stop the scanner and hide
+	 * a hit, so it gets the immediate mail of an unconfirmed finding, never less than the hit it may hide.
+	 *
+	 * @param string $path Absolute path.
+	 * @return array<string, mixed>
+	 */
+	public static function unscannedFile( string $path ): array {
+		$root     = wp_normalize_path( ABSPATH );
+		$relative = wp_normalize_path( $path );
+
+		return array(
+			'file'          => strpos( $relative, $root ) === 0 ? substr( $relative, strlen( $root ) ) : $relative,
+			'size'          => (int) @filesize( $path ),
+			'modified'      => '',
+			'matches'       => array(
+				array(
+					'type'        => 'scan_aborted',
+					'severity'    => 'high',
+					'line'        => 1,
+					'context'     => '',
+					'description' => __( 'The scan stopped while checking this file and skipped it', 'reportedip-malware-scanner' ),
+				),
+			),
+			'hash'          => (string) @md5_file( $path ),
+			'hash_verified' => false,
+			'hash_source'   => 'none',
+		);
+	}
+
+	/**
 	 * Collects the signature type IDs of a file finding.
 	 *
 	 * @param array<string, mixed> $file Suspicious file entry.

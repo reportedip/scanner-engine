@@ -432,22 +432,26 @@ class ScannerEngine {
 			$signature_id = isset( $signature['id'] ) ? $signature['id'] : 'unknown';
 			$pattern      = '/' . $signature['pattern'] . '/i';
 
-			/** The pattern whitelist loops over every pattern, so it is asked only after a hit; hits are rare. */
-			if ( @preg_match_all( $pattern, $content, $all, PREG_OFFSET_CAPTURE ) && ! ( $this->whitelist_manager && $this->whitelist_manager->is_feature_whitelisted( $file_path, $signature_id ) ) ) {
-				/**
-				 * Do not give up at the first hit: if it sits in a comment, the real code can follow further down. 'raw' signatures
-				 * target string contents (encodings, shell markers) and apply everywhere.
-				 */
-				$matched = null;
-				foreach ( array_slice( $all[0], 0, 25 ) as $candidate ) {
-					if ( ! empty( $signature['raw'] ) || ! $this->is_match_in_safe_context( $content, $candidate[1], $signature_id ) ) {
-						$matched = array( $candidate );
-						break;
-					}
+			/**
+			 * Do not give up at the first hit: if it sits in a comment, the real code can follow further down. 'raw' signatures
+			 * target string contents (encodings, shell markers) and apply everywhere. The first 25 hits are read one by one from
+			 * where the last one ended, as preg_match_all() would list them, without building the list of every hit (5 MB of a
+			 * short pattern are a million hits and several hundred MB). The pattern whitelist loops over every pattern, so it is
+			 * asked only after a hit; hits are rare.
+			 */
+			$matched = null;
+			$offset  = 0;
+			for ( $tries = 0; $tries < self::SIGNATURE_CANDIDATES && @preg_match( $pattern, $content, $hit, PREG_OFFSET_CAPTURE, $offset ) === 1; ++$tries ) {
+				if ( $tries === 0 && $this->whitelist_manager && $this->whitelist_manager->is_feature_whitelisted( $file_path, $signature_id ) ) {
+					break;
 				}
-				if ( $matched === null ) {
-					continue;
+				if ( ! empty( $signature['raw'] ) || ! $this->is_match_in_safe_context( $content, $hit[0][1], $signature_id ) ) {
+					$matched = array( $hit[0] );
+					break;
 				}
+				$offset = $hit[0][1] + max( 1, strlen( $hit[0][0] ) );
+			}
+			if ( $matched !== null ) {
 				$line_number = $this->get_line_number( $content, $matched[0][1] );
 
 				if ( strpos( $signature_id, 'php_base64_keyword_' ) === 0 ) {
@@ -489,6 +493,11 @@ class ScannerEngine {
 	}
 
 	/**
+	 * Hits of one signature checked per file at most for a hit outside comments and strings.
+	 */
+	private const SIGNATURE_CANDIDATES = 25;
+
+	/**
 	 * Check if match is in a safe context (comment, string, etc.)
 	 *
 	 * The comment and string ranges of the file are computed once from its start: by the PHP tokenizer for files with a
@@ -528,9 +537,10 @@ class ScannerEngine {
 
 	/**
 	 * Files up to this size are tokenized; the token array of a larger file would cost too much memory, so the lexer reads
-	 * it instead.
+	 * it instead. A file of short tokens costs up to about 250 bytes of token array per byte (PHP 7.4 and 8): at 128 KB
+	 * that is about 32 MB, at the former 512 KB about 128 MB, enough to kill a chunk on a host with 128M.
 	 */
-	private const TOKENIZE_MAX_BYTES = 524288;
+	private const TOKENIZE_MAX_BYTES = 131072;
 
 	/**
 	 * Comment and string ranges of the file checked last, so all signatures share one pass per file.
@@ -546,17 +556,28 @@ class ScannerEngine {
 	 * @return array<int, int>|null Null when the file has no PHP open tag.
 	 */
 	private static function safe_token_ranges( $content ) {
+		return self::ranges_of_tokens( @token_get_all( $content ) );
+	}
+
+	/**
+	 * Byte ranges of the comments and string literals in a token stream, see safe_token_ranges(). A comment that starts
+	 * with `#[` is no safe range: PHP 7 tokenizes an attribute as a comment up to the line end, PHP 8 runs what follows.
+	 *
+	 * @param array<int, mixed> $tokens Tokens of token_get_all().
+	 * @return array<int, int>|null Null when the stream has no PHP open tag.
+	 */
+	private static function ranges_of_tokens( array $tokens ) {
 		$safe_types = array( T_CONSTANT_ENCAPSED_STRING, T_COMMENT, T_DOC_COMMENT, T_ENCAPSED_AND_WHITESPACE );
 		$ranges     = array();
 		$has_code   = false;
 		$position   = 0;
 
-		foreach ( @token_get_all( $content ) as $token ) {
+		foreach ( $tokens as $token ) {
 			$text = is_array( $token ) ? $token[1] : $token;
 			if ( is_array( $token ) ) {
 				if ( $token[0] === T_OPEN_TAG || $token[0] === T_OPEN_TAG_WITH_ECHO ) {
 					$has_code = true;
-				} elseif ( in_array( $token[0], $safe_types, true ) ) {
+				} elseif ( in_array( $token[0], $safe_types, true ) && ! ( $token[0] === T_COMMENT && strncmp( $text, '#[', 2 ) === 0 ) ) {
 					$ranges[] = $position;
 					$ranges[] = $position + strlen( $text );
 				}
@@ -902,12 +923,17 @@ class ScannerEngine {
 			$is_long_line_whitelisted = $this->whitelist_manager->is_feature_whitelisted( $file_path, 'long_line_obfuscation' );
 		}
 
-		$lines = explode( "\n", $content );
+		$lines     = explode( "\n", $content );
+		$data_file = null;
 		foreach ( $lines as $line_num => $line ) {
 			$line_len = strlen( $line );
 			if ( $line_len > 2000 && ! $is_long_line_whitelisted ) {
 				if ( $this->is_benign_long_line( $line ) ) {
 					continue;
+				}
+				$data_file ??= $this->is_literal_data_file( $content );
+				if ( $data_file ) {
+					break;
 				}
 
 				$severity  = ( $line_len > 5000 ) ? 'medium' : 'low';
@@ -964,6 +990,248 @@ class ScannerEngine {
 		}
 
 		return preg_match( '//u', $payload ) !== 1;
+	}
+
+	/**
+	 * Separators (`,` and `=>`) a literal data file may have at most; WooCommerce's German .l10n.php, the largest one known,
+	 * has about 30,000. A file with more is no data file for this check, so a long line in it stays a finding.
+	 */
+	private const LITERAL_MAX_SEPARATORS = 200000;
+
+	/**
+	 * Steps (literals, operators, comments) the literal reader takes at most per file, for the time it may cost; the
+	 * WooCommerce file takes about 50,000.
+	 */
+	private const LITERAL_MAX_STEPS = 400000;
+
+	/**
+	 * Nesting depth of arrays in a literal data file at most.
+	 */
+	private const LITERAL_MAX_DEPTH = 32;
+
+	/**
+	 * Steps the literal reader took for the current file.
+	 *
+	 * @var int
+	 */
+	private $literal_steps = 0;
+
+	/**
+	 * Whether a PHP file only returns literal data, as the .l10n.php translation files of WordPress and the asset manifests
+	 * of build tools do: after the open tag exactly `return`, one literal and `;`, at most a close tag and blank lines
+	 * behind. A literal is a string, a number (also with a sign), true, false, null, literals joined with a dot (the plural
+	 * forms of a .l10n.php file), or an array in `[]` or `array()` of literals with optional literal keys. Nothing else
+	 * passes: no parenthesis outside `array(`, so a string, a closing parenthesis or bracket is never called, no name, no
+	 * variable, no interpolation in a double quoted string, no heredoc, and `#[` is no comment (PHP 7 read it as one, PHP 8
+	 * runs the attribute). Such a file runs no code, so a long line in it is data.
+	 *
+	 * The file is read in place, without token_get_all(): its token array would cost about 130 bytes per byte for a file
+	 * of short tokens, so a 5 MB file could exhaust the memory of the scan chunk. Memory stays flat; more than
+	 * LITERAL_MAX_SEPARATORS separators, LITERAL_MAX_STEPS steps or LITERAL_MAX_DEPTH levels make the file no data file.
+	 *
+	 * @param string $content File content.
+	 * @return bool
+	 */
+	private function is_literal_data_file( string $content ): bool {
+		if ( ! preg_match( '/^\s*<\?php\s+return[\s\[(]/', $content, $head ) || substr_count( $content, ',' ) + substr_count( $content, '=>' ) > self::LITERAL_MAX_SEPARATORS ) {
+			return false;
+		}
+
+		$this->literal_steps = 0;
+		$pos                 = strlen( $head[0] ) - 1;
+		if ( ! $this->literal_expression( $content, $pos, 0 ) || ';' !== $this->literal_next( $content, $pos ) ) {
+			return false;
+		}
+		++$pos;
+		$rest = $this->literal_next( $content, $pos );
+		if ( '' === $rest ) {
+			return true;
+		}
+
+		return '?>' === $rest && '' === trim( substr( $content, $pos + 2 ), " \t\r\n" );
+	}
+
+	/**
+	 * Skips white space and comments from $pos on and names what comes next: one of `[ ] ( ) , ; .`, `=>`, `?>`, `'` or
+	 * `"` for a string, `0` for a number, `a` for a word, `-` or `+` for a sign, '' at the end, `!` for anything else.
+	 * A `//` or `#` comment ends at the line end or at `?>`, as in PHP; `#[` is no comment.
+	 *
+	 * @param string $content File content.
+	 * @param int    $pos     Position, moved to the next token.
+	 * @return string
+	 */
+	private function literal_next( string $content, int &$pos ): string {
+		$length = strlen( $content );
+		while ( true ) {
+			$pos += strspn( $content, " \t\r\n", $pos );
+			if ( $pos >= $length ) {
+				return '';
+			}
+			$two = substr( $content, $pos, 2 );
+			if ( '/*' === $two ) {
+				$close = strpos( $content, '*/', $pos + 2 );
+				if ( false === $close ) {
+					return '!';
+				}
+				$pos = $close + 2;
+			} elseif ( '//' === $two || ( '#' === $content[ $pos ] && '#[' !== $two ) ) {
+				$end = $pos + strcspn( $content, "\r\n", $pos );
+				$tag = strpos( substr( $content, $pos, $end - $pos ), '?>' );
+				$pos = false === $tag ? $end : $pos + $tag;
+			} else {
+				break;
+			}
+			if ( ++$this->literal_steps > self::LITERAL_MAX_STEPS ) {
+				return '!';
+			}
+		}
+
+		$char = $content[ $pos ];
+		if ( '=>' === $two || '?>' === $two ) {
+			return $two;
+		}
+		if ( false !== strpos( '[](),;.-+\'"', $char ) ) {
+			return $char;
+		}
+		if ( $char >= '0' && $char <= '9' ) {
+			return '0';
+		}
+
+		return ( $char >= 'a' && $char <= 'z' ) || ( $char >= 'A' && $char <= 'Z' ) ? 'a' : '!';
+	}
+
+	/**
+	 * Reads one literal expression from $pos on: literals joined with dots.
+	 *
+	 * @param string $content File content.
+	 * @param int    $pos     Position, moved behind the expression.
+	 * @param int    $depth   Array nesting so far.
+	 * @return bool Whether a literal expression stood there.
+	 */
+	private function literal_expression( string $content, int &$pos, int $depth ): bool {
+		while ( true ) {
+			if ( ! $this->literal_term( $content, $pos, $depth ) ) {
+				return false;
+			}
+			if ( '.' !== $this->literal_next( $content, $pos ) ) {
+				return true;
+			}
+			++$pos;
+		}
+	}
+
+	/**
+	 * Reads one literal from $pos on: string, signed or plain number, true, false, null, or an array of literals.
+	 *
+	 * @param string $content File content.
+	 * @param int    $pos     Position, moved behind the literal.
+	 * @param int    $depth   Array nesting so far.
+	 * @return bool Whether a literal stood there.
+	 */
+	private function literal_term( string $content, int &$pos, int $depth ): bool {
+		if ( ++$this->literal_steps > self::LITERAL_MAX_STEPS ) {
+			return false;
+		}
+		$kind = $this->literal_next( $content, $pos );
+		if ( '-' === $kind || '+' === $kind ) {
+			++$pos;
+			$kind = $this->literal_next( $content, $pos );
+			if ( '0' !== $kind ) {
+				return false;
+			}
+		}
+		if ( '0' === $kind ) {
+			if ( ! preg_match( '/\G(?:0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?)(?![0-9A-Za-z_.\x80-\xff])/', $content, $number, 0, $pos ) ) {
+				return false;
+			}
+			$pos += strlen( $number[0] );
+			return true;
+		}
+		if ( "'" === $kind ) {
+			return $this->literal_string( $content, $pos, "'" );
+		}
+		if ( '"' === $kind ) {
+			return $this->literal_string( $content, $pos, '"' );
+		}
+		if ( 'a' === $kind && preg_match( '/\G(?:true|false|null|array)(?![0-9A-Za-z_\x80-\xff])/i', $content, $word, 0, $pos ) ) {
+			$pos += strlen( $word[0] );
+			if ( 'array' !== strtolower( $word[0] ) ) {
+				return true;
+			}
+			if ( $depth >= self::LITERAL_MAX_DEPTH || '(' !== $this->literal_next( $content, $pos ) ) {
+				return false;
+			}
+			++$pos;
+			return $this->literal_elements( $content, $pos, ')', $depth + 1 );
+		}
+		if ( '[' === $kind && $depth < self::LITERAL_MAX_DEPTH ) {
+			++$pos;
+			return $this->literal_elements( $content, $pos, ']', $depth + 1 );
+		}
+
+		return false;
+	}
+
+	/**
+	 * Reads a string literal from its opening quote on. A single quoted string takes everything up to the next quote that
+	 * no backslash escapes; a double quoted one the same, but a `$` in it (interpolation) makes it code.
+	 *
+	 * @param string $content File content.
+	 * @param int    $pos     Position of the opening quote, moved behind the closing one.
+	 * @param string $quote   The quote character.
+	 * @return bool Whether a closed string without interpolation stood there.
+	 */
+	private function literal_string( string $content, int &$pos, string $quote ): bool {
+		$stop   = '"' === $quote ? '"\\$' : "'\\";
+		$length = strlen( $content );
+		++$pos;
+		while ( $pos < $length ) {
+			$pos += strcspn( $content, $stop, $pos );
+			if ( $pos >= $length || '$' === $content[ $pos ] ) {
+				return false;
+			}
+			if ( $quote === $content[ $pos ] ) {
+				++$pos;
+				return true;
+			}
+			$pos += 2;
+		}
+
+		return false;
+	}
+
+	/**
+	 * Reads the elements of an array literal up to and including its closing character: literal values, each with an
+	 * optional literal key, separated by commas, a trailing comma allowed.
+	 *
+	 * @param string $content File content.
+	 * @param int    $pos     Position behind the opening character, moved behind the closing one.
+	 * @param string $close   Closing character, ']' or ')'.
+	 * @param int    $depth   Array nesting including this array.
+	 * @return bool Whether only literals stood there.
+	 */
+	private function literal_elements( string $content, int &$pos, string $close, int $depth ): bool {
+		while ( $close !== $this->literal_next( $content, $pos ) ) {
+			if ( ! $this->literal_expression( $content, $pos, $depth ) ) {
+				return false;
+			}
+			$kind = $this->literal_next( $content, $pos );
+			if ( '=>' === $kind ) {
+				$pos += 2;
+				if ( ! $this->literal_expression( $content, $pos, $depth ) ) {
+					return false;
+				}
+				$kind = $this->literal_next( $content, $pos );
+			}
+			if ( ',' === $kind ) {
+				++$pos;
+			} elseif ( $close !== $kind ) {
+				return false;
+			}
+		}
+		++$pos;
+
+		return true;
 	}
 
 	/**

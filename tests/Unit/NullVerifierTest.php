@@ -147,11 +147,14 @@ final class NullVerifierTest extends TestCase {
 	}
 
 	/**
-	 * Every database finding is marked unverified, a critical one too.
+	 * Database findings follow the rule of the file findings: a pattern hit with high or critical severity becomes
+	 * unknown, counts as confirmed and so reaches the alert mail; a medium hit and the heuristic recent_admin stay
+	 * unverified. The free scanner promises alert mails for serious findings, and the maintenance plugin mails
+	 * database findings too.
 	 *
 	 * @return void
 	 */
-	public function test_db_findings_stay_unverified(): void {
+	public function test_db_findings_high_or_critical_become_unknown(): void {
 		$state = array(
 			'kind'       => ScanState::KIND_DB,
 			'categories' => array(
@@ -160,6 +163,16 @@ final class NullVerifierTest extends TestCase {
 						'type'     => 'post_injection',
 						'severity' => 'critical',
 					),
+					array(
+						'type'     => 'post_injection',
+						'severity' => 'medium',
+					),
+				),
+				'users'   => array(
+					array(
+						'type'     => 'recent_admin',
+						'severity' => 'high',
+					),
 				),
 				'options' => array(),
 			),
@@ -167,9 +180,83 @@ final class NullVerifierTest extends TestCase {
 
 		$result = ( new NullVerifier() )->verifyDbFindings( $state );
 
-		self::assertSame( 'unverified', $result['categories']['posts'][0]['verify_status'] );
-		self::assertFalse( ScanStatusEvaluator::isConfirmedDbFinding( $result['categories']['posts'][0] ) );
+		self::assertSame( 'unknown', $result['categories']['posts'][0]['verify_status'] );
+		self::assertTrue( ScanStatusEvaluator::isConfirmedDbFinding( $result['categories']['posts'][0] ) );
+		self::assertSame( 'unverified', $result['categories']['posts'][1]['verify_status'] );
+		self::assertSame( 'unverified', $result['categories']['users'][0]['verify_status'] );
+		self::assertFalse( ScanStatusEvaluator::isConfirmedDbFinding( $result['categories']['users'][0] ) );
 		self::assertSame( array(), $result['categories']['options'] );
+	}
+
+	/**
+	 * A new database finding that the null verifier marked unknown is actionable, so the alert mail goes out.
+	 *
+	 * @return void
+	 */
+	public function test_unknown_db_finding_is_actionable(): void {
+		$manager = new NotificationManager(
+			Mockery::mock( FindingsLedger::class ),
+			Mockery::mock( ReportGenerator::class )
+		);
+		$method  = new \ReflectionMethod( NotificationManager::class, 'actionableNewEntries' );
+
+		$actionable = $method->invoke(
+			$manager,
+			array(
+				'new' => array(
+					array(
+						'key'           => 'db:post_1',
+						'kind'          => FindingsLedger::KIND_DB,
+						'severity'      => 'critical',
+						'status'        => FindingsLedger::STATUS_OPEN,
+						'verify_status' => 'unknown',
+					),
+				),
+			)
+		);
+
+		self::assertCount( 1, $actionable );
+	}
+
+	/**
+	 * A file the scan stopped on is high and marked unknown, so its new entry is actionable and gets the immediate mail;
+	 * as a heuristic it never makes the scan infected, the status is warning.
+	 *
+	 * @return void
+	 */
+	public function test_a_skipped_file_is_mailed_but_not_confirmed(): void {
+		$state  = array(
+			'kind'             => ScanState::KIND_FILE,
+			'suspicious_files' => array(
+				array(
+					'file'    => 'wp-content/uploads/stopper.php',
+					'matches' => array(
+						array(
+							'type'     => 'scan_aborted',
+							'severity' => 'high',
+						),
+					),
+				),
+			),
+		);
+		$result = ( new NullVerifier() )->verifyFileFindings( $state );
+
+		self::assertSame( 'unknown', $result['suspicious_files'][0]['verify_status'] );
+		self::assertFalse( ScanStatusEvaluator::isConfirmedFile( $result['suspicious_files'][0] ) );
+		self::assertSame( 'warning', ScanStatusEvaluator::fileStatus( $result['suspicious_files'] ) );
+
+		$manager = new NotificationManager( Mockery::mock( FindingsLedger::class ), Mockery::mock( ReportGenerator::class ) );
+		$new     = array(
+			array(
+				'key'           => 'file:stopper',
+				'kind'          => FindingsLedger::KIND_FILE,
+				'severity'      => 'high',
+				'status'        => FindingsLedger::STATUS_OPEN,
+				'verify_status' => $result['suspicious_files'][0]['verify_status'],
+			),
+		);
+		self::assertCount( 1, ( new \ReflectionMethod( NotificationManager::class, 'actionableNewEntries' ) )->invoke( $manager, array( 'new' => $new ) ) );
+		self::assertTrue( ( new \ReflectionMethod( NotificationManager::class, 'hasHighOrCritical' ) )->invoke( $manager, $new ) );
 	}
 
 	/**
