@@ -91,7 +91,7 @@ final class DoctorCommandTest extends CliTestCase {
 		self::assertSame( ExitCode::CLEAN, $this->doctor() );
 
 		$rows = $this->rows();
-		self::assertSame( array( 'php', 'storage', 'wporg', 'cron', 'last_scan', 'verifier', 'open_findings' ), array_keys( $rows ) );
+		self::assertSame( array( 'php', 'storage', 'wporg', 'themes', 'cron', 'last_scan', 'verifier', 'open_findings' ), array_keys( $rows ) );
 		foreach ( $rows as $id => $row ) {
 			self::assertContains( $row['status'], array( 'ok', 'warn', 'fail' ), $id );
 			self::assertNotSame( '', trim( $row['detail'] ), $id );

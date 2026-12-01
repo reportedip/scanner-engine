@@ -154,6 +154,7 @@ final class FileInspectionRulesTest extends TestCase {
 							'source'   => 'none',
 						),
 						'has_checksums' => false,
+						'known_path'    => true,
 					),
 					$config
 				);
@@ -204,6 +205,11 @@ final class FileInspectionRulesTest extends TestCase {
 			/** @param string $path File path. */
 			public function has_checksums_for_path( $path ): bool {
 				return (bool) $this->config['has_checksums'];
+			}
+
+			/** @param string $path File path. */
+			public function is_known_package_path( string $path ): bool {
+				return (bool) $this->config['known_path'];
 			}
 		};
 	}
@@ -593,6 +599,42 @@ echo 1;
 		self::assertCount( 1, $result['matches'] );
 		self::assertSame( 'php_evil_backdoor', $result['matches'][0]['type'] );
 		self::assertSame( 'medium', $result['matches'][0]['severity'] );
+	}
+
+	/**
+	 * Rule 1 caps only a changed file the set lists and only weak signatures: a web shell signature (category backdoor or
+	 * shell) in a listed file and any signature in a file the set does not list (dropped into a plugin or theme folder)
+	 * keep their severity, in plugins and themes alike.
+	 *
+	 * @return void
+	 */
+	public function test_cap_needs_a_listed_path_and_a_weak_signature(): void {
+		$signature = static fn( string $category ): array => array(
+			'id'          => 'sig_' . ( '' === $category ? 'weak' : $category ),
+			'pattern'     => 'evil_backdoor_call',
+			'severity'    => 'critical',
+			'description' => 'x',
+			'category'    => $category,
+		);
+		$cases     = array(
+			'theme webshell in a listed file'  => array( 'backdoor', true, 'critical' ),
+			'plugin passthru in a listed file' => array( 'shell', true, 'critical' ),
+			'weak hit in a file not listed'    => array( 'obfuscation', false, 'critical' ),
+			'weak hit in a listed file'        => array( 'obfuscation', true, 'medium' ),
+		);
+		foreach ( $cases as $name => list( $category, $listed, $expected ) ) {
+			$engine = new ScannerEngine(
+				$this->fakeSignatureDb( array( $signature( $category ) ) ),
+				$this->fakeWhitelistManager(
+					array(
+						'has_checksums' => true,
+						'known_path'    => $listed,
+					)
+				)
+			);
+			$result = $engine->scan_single_file( $this->createFile( 'cap-' . md5( $name ) . '.php', "<?php\nevil_backdoor_call(\$x);\n" ), array( 'sensitivity' => 'standard' ) );
+			self::assertSame( $expected, $result['matches'][0]['severity'], $name );
+		}
 	}
 
 	/**

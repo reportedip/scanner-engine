@@ -17,6 +17,7 @@ namespace ReportedIP\Scanner\Engine\Tests\Unit;
 
 use Brain\Monkey\Filters;
 use Brain\Monkey\Functions;
+use ReportedIP\Scanner\Engine\Contracts\VerifierInterface;
 use ReportedIP\Scanner\Engine\Runtime;
 use ReportedIP\Scanner\Engine\ScanController;
 use ReportedIP\Scanner\Engine\ScanState;
@@ -229,6 +230,9 @@ final class ScanControllerTest extends TestCase {
 			/** @var array<string, bool> Slug keys whose fetch went unanswered. */
 			public $outages = array();
 
+			/** @var array<int, string>|null Relative paths wordpress.org could vouch for; null for every path. */
+			public $known = null;
+
 			/** @var bool */
 			public $fetchingEnabled = true;
 
@@ -270,6 +274,28 @@ final class ScanControllerTest extends TestCase {
 			 */
 			public function has_checksum_outage( string $slugKey ): bool {
 				return isset( $this->outages[ $slugKey ] );
+			}
+
+			/**
+			 * Whether wordpress.org could vouch for the path.
+			 */
+			public function is_known_package_path( string $path ): bool {
+				if ( null === $this->known ) {
+					return true;
+				}
+				foreach ( $this->known as $relative ) {
+					if ( substr( str_replace( '\\', '/', $path ), -strlen( $relative ) ) === $relative ) {
+						return true;
+					}
+				}
+				return false;
+			}
+
+			/**
+			 * Reason of the outage.
+			 */
+			public function get_checksum_outage_reason(): string {
+				return array() === $this->outages ? '' : 'cURL error 7: Failed to connect';
 			}
 
 			/** @return array<string, mixed> */
@@ -1051,6 +1077,100 @@ final class ScanControllerTest extends TestCase {
 			array_column( $engine->persisted['suspicious_files'], 'verify_status', 'file' )
 		);
 		self::assertSame( 'infected', $engine->persisted['status'] );
+
+		/** Without the checksums an original core file cannot be told from a changed one: medium at most, with the reason. */
+		self::assertSame(
+			array(
+				'wp-includes/assets/script-loader-packages.php' => 'medium',
+				'wp-admin/includes/file.php'                    => 'medium',
+				'wp-content/uploads/2026/11/cache.php'          => 'critical',
+				'shell.php'                                     => 'critical',
+				'wp-content/mu-plugins/loader.php'              => 'critical',
+			),
+			array_map( static fn( array $file ): string => $file['matches'][0]['severity'], array_column( $engine->persisted['suspicious_files'], null, 'file' ) )
+		);
+		self::assertSame( 2, $engine->persisted['verification']['checksums_unavailable'] );
+		self::assertSame( 'cURL error 7: Failed to connect', $engine->persisted['verification']['checksums_unavailable_reason'] );
+	}
+
+	/**
+	 * Only a file wordpress.org could vouch for waits for the checksums and is capped at medium: a known core or plugin path
+	 * without a strong class. A backdoor or web shell signature, a feed hash and a foreign file in a wp.org package folder
+	 * stay critical and are mailed. A verifier other than the NullVerifier (the cloud) caps nothing.
+	 *
+	 * @return void
+	 */
+	public function test_outage_caps_only_files_wordpress_org_could_vouch_for(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+
+		$files = array(
+			'wp-includes/known.php'                 => array( 'php_obfuscate_eval_comment', 'obfuscation' ),
+			'wp-includes/known-shell.php'           => array( 'php_webshell_filesman', 'backdoor' ),
+			'wp-includes/known-passthru.php'        => array( 'php_backdoor_passthru', 'shell' ),
+			'wp-content/plugins/akismet/known.php'  => array( 'php_obfuscate_eval_comment', 'obfuscation' ),
+			'wp-content/plugins/akismet/x.php'      => array( 'php_obfuscate_eval_comment', 'obfuscation' ),
+			'wp-content/plugins/akismet/feed.php'   => array( 'feed_confirmed_malware', '' ),
+			'wp-content/plugins/akismet/died.php'   => array( 'scan_aborted', '' ),
+			'wp-content/themes/parent/known.php'    => array( 'php_obfuscate_eval_comment', 'obfuscation' ),
+			'wp-content/themes/parent/shell.php'    => array( 'php_webshell_filesman', 'backdoor' ),
+			'wp-content/themes/parent/dropped.php'  => array( 'php_obfuscate_eval_comment', 'obfuscation' ),
+		);
+		$run   = function ( ?VerifierInterface $verifier ) use ( $files ): array {
+			$scanState          = $this->scanState();
+			$whitelist          = $this->countingWhitelistManager();
+			$whitelist->outages = array(
+				'core'           => true,
+				'plugin:akismet' => true,
+				'theme:parent'   => true,
+			);
+			$whitelist->known   = array( 'wp-includes/known.php', 'wp-includes/known-shell.php', 'wp-includes/known-passthru.php', 'wp-content/plugins/akismet/known.php', 'wp-content/plugins/akismet/feed.php', 'wp-content/plugins/akismet/died.php', 'wp-content/themes/parent/known.php', 'wp-content/themes/parent/shell.php' );
+			$engine             = $this->fakeEngine();
+			$controller         = new ScanController( $engine, $this->fakeDbScanner(), $whitelist, $scanState, null, $verifier );
+
+			$state                           = $scanState->createFileState( 'scan_vouch', 'cron', array() );
+			$state['phase']                  = 'verifying';
+			$state['checksum_slugs_pending'] = array( 'core', 'plugin:akismet', 'theme:parent' );
+			foreach ( $files as $path => list( $type, $category ) ) {
+				$state['suspicious_files'][] = array(
+					'file'    => $path,
+					'hash'    => md5( $path ),
+					'matches' => array(
+						array(
+							'type'     => $type,
+							'severity' => 'critical',
+							'category' => $category,
+						),
+					),
+				);
+			}
+			$scanState->saveState( ScanState::KIND_FILE, $state );
+			$controller->runChunk( ScanState::KIND_FILE, 'scan_vouch' );
+
+			return array_map(
+				static fn( array $file ): string => $file['matches'][0]['severity'] . ' ' . ( $file['verify_status'] ?? '-' ) . ' ' . ( $file['verify_reason'] ?? '-' ),
+				array_column( $engine->persisted['suspicious_files'], null, 'file' )
+			);
+		};
+
+		self::assertSame(
+			array(
+				'wp-includes/known.php'                => 'medium unverified checksums_unavailable',
+				'wp-includes/known-shell.php'          => 'critical unknown -',
+				'wp-includes/known-passthru.php'       => 'critical unknown -',
+				'wp-content/plugins/akismet/known.php' => 'medium unverified checksums_unavailable',
+				'wp-content/plugins/akismet/x.php'     => 'critical unknown -',
+				'wp-content/plugins/akismet/feed.php'  => 'critical unknown -',
+				'wp-content/plugins/akismet/died.php'  => 'critical unknown -',
+				'wp-content/themes/parent/known.php'   => 'medium unverified checksums_unavailable',
+				'wp-content/themes/parent/shell.php'   => 'critical unknown -',
+				'wp-content/themes/parent/dropped.php' => 'critical unknown -',
+			),
+			$run( null )
+		);
+
+		$cloud = $run( new FakeVerifier() );
+		self::assertSame( 'critical', strtok( $cloud['wp-includes/known.php'], ' ' ), 'the cloud verifier caps nothing' );
+		self::assertSame( 'critical', strtok( $cloud['wp-content/plugins/akismet/known.php'], ' ' ) );
 	}
 
 	/**

@@ -16,14 +16,15 @@ declare(strict_types=1);
 namespace ReportedIP\Scanner\Engine\Cli;
 
 /**
- * Compares core and plugins with the checksums of wordpress.org. Themes have no checksums there.
+ * Compares core, plugins and themes with the checksums of wordpress.org. wordpress.org publishes no theme checksums; a
+ * theme is compared only with the set of the theme provider the host set.
  */
 final class ChecksumsCommand {
 
 	/**
 	 * Columns of the result table.
 	 */
-	private const FIELDS = array( 'package', 'version', 'status', 'modified_files' );
+	private const FIELDS = array( 'package', 'version', 'status', 'modified_files', 'added_files', 'reason' );
 
 	/**
 	 * Modified files named in the warning of one package.
@@ -31,14 +32,23 @@ final class ChecksumsCommand {
 	private const LISTED_FILES = 10;
 
 	/**
+	 * Filter of the line printed when themes are checked for findings only, so a host can add where the comparison comes from.
+	 */
+	public const THEME_NOTE_FILTER = 'reportedip_scanner_theme_checksums_note';
+
+	/**
 	 * Verifies the files of WordPress core and plugins against the checksums of wordpress.org.
 	 *
-	 * Without a flag it checks core and every installed plugin in a folder and lists every theme. wordpress.org publishes no
-	 * theme checksums, so a theme always shows as no_checksums, as does a plugin that is not on wordpress.org (premium and
-	 * custom code). A package that wordpress.org did not answer for shows as unreachable, and a warning says so. Removed
-	 * files are not counted as modified.
+	 * Without a flag it checks core, every installed plugin in a folder and every theme. wordpress.org publishes no theme
+	 * checksums: with a theme provider of the host a theme is compared with the set of its version, a code file the set does
+	 * not list counts as added; without one every theme shows as no_checksums and a line says that themes are checked for
+	 * findings only. A child theme, a theme the provider has no set for and a plugin that is not on wordpress.org (premium
+	 * and custom code) show as no_checksums. A package whose source did not answer shows as unreachable, and a warning says
+	 * so. Removed files are not counted as modified. A PHP file in wp-admin or wp-includes that the core release does not
+	 * ship counts as added and makes core modified.
 	 *
-	 * Exit codes: 0 nothing modified, 1 at least one package has modified files, 2 the plugin or theme is not installed.
+	 * Exit codes: 0 nothing modified, 1 at least one package has modified files, 2 the plugin or theme is not installed, 3
+	 * nothing modified but at least one package unreachable.
 	 *
 	 * ## OPTIONS
 	 *
@@ -49,7 +59,7 @@ final class ChecksumsCommand {
 	 * : Verify one plugin, by the name of its folder.
 	 *
 	 * [--theme=<slug>]
-	 * : List one theme, by the name of its folder. It shows as no_checksums, because wordpress.org has no theme checksums.
+	 * : Verify one theme, by the name of its folder. Without a theme provider it shows as no_checksums.
 	 *
 	 * [--format=<format>]
 	 * : Output format.
@@ -82,6 +92,7 @@ final class ChecksumsCommand {
 		}
 
 		$manager = Context::whitelist();
+		$local   = false;
 		$rows    = array();
 		$counts  = array(
 			'verified'     => 0,
@@ -97,15 +108,22 @@ final class ChecksumsCommand {
 				'version'        => $result['version'],
 				'status'         => $result['status'],
 				'modified_files' => count( $result['modified'] ),
+				'added_files'    => count( $result['added'] ),
+				'reason'         => (string) ( $result['reason'] ?? '' ),
 			);
 			++$counts[ $result['status'] ];
+			$local = $local || 'no_provider' === ( $result['reason'] ?? '' );
 
 			if ( 'unreachable' === $result['status'] ) {
-				Output::warning( sprintf( '%s: wordpress.org did not answer, the package was not checked.', $name ) );
+				Output::warning( sprintf( 'theme' === $kind ? '%s: the theme checksum service did not answer, the theme was not checked.' : '%s: wordpress.org did not answer, the package was not checked.', $name ) );
 			}
 			if ( array() !== $result['modified'] ) {
 				$more = count( $result['modified'] ) - self::LISTED_FILES;
 				Output::warning( sprintf( '%s: modified %s%s', $name, implode( ', ', array_slice( $result['modified'], 0, self::LISTED_FILES ) ), $more > 0 ? sprintf( ' (+%d more)', $more ) : '' ) );
+			}
+			if ( array() !== $result['added'] ) {
+				$more = count( $result['added'] ) - self::LISTED_FILES;
+				Output::warning( sprintf( '%s: not in the release %s%s', $name, implode( ', ', array_slice( $result['added'], 0, self::LISTED_FILES ) ), $more > 0 ? sprintf( ' (+%d more)', $more ) : '' ) );
 			}
 		}
 
@@ -114,9 +132,14 @@ final class ChecksumsCommand {
 		if ( 'table' === $format ) {
 			Output::line( sprintf( 'Checked %d packages: %d verified, %d modified, %d without checksums, %d unreachable.', count( $rows ), $counts['verified'], $counts['modified'], $counts['no_checksums'], $counts['unreachable'] ) );
 		}
+		if ( $local && 'table' === $format ) {
+			Output::line( (string) apply_filters( 'reportedip_scanner_theme_checksums_note', 'Themes are checked for findings only; theme checksums need the Business plan.', 'cli' ) );
+		}
 
 		if ( $counts['modified'] > 0 ) {
 			Output::halt( ExitCode::FINDINGS );
+		} elseif ( $counts['unreachable'] > 0 ) {
+			Output::halt( ExitCode::UNREACHABLE );
 		}
 	}
 

@@ -22,6 +22,7 @@ use ReportedIP\Scanner\Engine\ScanController;
 use ReportedIP\Scanner\Engine\ScanState;
 use ReportedIP\Scanner\Engine\Storage\StoragePaths;
 use ReportedIP\Scanner\Engine\Verification\NullVerifier;
+use ReportedIP\Scanner\Engine\Whitelist\WhitelistManager;
 
 /**
  * Each check returns a row with id, status (ok, warn or fail), what it found and the next step. Used by the doctor
@@ -62,6 +63,7 @@ final class Doctor {
 			self::php(),
 			self::storage(),
 			self::wporg(),
+			self::themes( $controller ),
 			self::cron( $commandPrefix ),
 			self::lastScan( $controller, $commandPrefix ),
 			self::verifier( $controller ),
@@ -312,6 +314,32 @@ final class Doctor {
 			'verifier',
 			'ok',
 			$mode === 'local' ? __( 'local, no central verdicts, signature hits high or critical are mailed', 'reportedip-malware-scanner' ) : __( 'cloud, AI-assisted verification by the central service', 'reportedip-malware-scanner' )
+		);
+	}
+
+	/**
+	 * Whether theme files are compared with checksums: without a theme provider they are checked for findings only, with
+	 * one the row counts the themes with a cached set (child themes and themes without a wordpress.org release have none).
+	 *
+	 * @param ScanController $controller Controller of the host.
+	 * @return array{id: string, status: string, detail: string, next: string}
+	 */
+	private static function themes( ScanController $controller ): array {
+		$manager = $controller->getWhitelistManager();
+		$state   = $manager instanceof WhitelistManager ? $manager->theme_checksum_state() : array( 'provider' => false );
+
+		if ( empty( $state['provider'] ) ) {
+			/** The host words this row (whitelabel) through the same filter as the line of checksums verify, context doctor. */
+			$detail = apply_filters( 'reportedip_scanner_theme_checksums_note', __( 'Themes are checked for findings only; theme checksums need the Business plan', 'reportedip-malware-scanner' ), 'doctor' );
+
+			return self::row( 'themes', 'ok', is_string( $detail ) && '' !== $detail ? $detail : __( 'Themes are checked for findings only; theme checksums need the Business plan', 'reportedip-malware-scanner' ) );
+		}
+
+		return self::row(
+			'themes',
+			'ok',
+			/* translators: 1: themes with checksums at hand, 2: installed themes */
+			sprintf( _n( 'Theme checksums on: %1$d of %2$d theme has its set at hand. A scan fetches the set when it flags a theme file; child and premium themes have none', 'Theme checksums on: %1$d of %2$d themes have their set at hand. A scan fetches the set when it flags a theme file; child and premium themes have none', (int) $state['themes'], 'reportedip-malware-scanner' ), (int) $state['compared'], (int) $state['themes'] )
 		);
 	}
 

@@ -176,4 +176,36 @@ return array (
     'p64' => 'ZXZhbFxzKlwoXHMqYmFzZTY0X2RlY29kZVxzKlwo',
     'd64' => 'RGlyZWN0IGV2YWwgb2YgYmFzZTY0LWRlY29kZWQgaW5wdXQ=',
   ),
+  20 => 
+  array (
+    'id' => 'php_backdoor_auto_login_admin',
+    'severity' => 'high',
+    'category' => 'backdoor',
+    'p64' => 'aXNzZXRccypcKFxzKlwkXyhHRVR8UE9TVHxSRVFVRVNUfENPT0tJRSlccypcW1teXF1dezEsNjR9XF1ccypcKVxzKlwpXHMqXHsoPzpbXn0kXXxcJCg/OlteX118X1teR1BSQ10pKXswLDMwMH0/Z2V0X3VzZXJzXHMqXChccyooYXJyYXlccypcKHxcWylccypbJyJdcm9sZVsnIl1ccyo9PlxzKlsnIl1hZG1pbmlzdHJhdG9yWyciXVtefV17MCw2MDB9P3dwX3NldF9hdXRoX2Nvb2tpZVxzKlwo',
+    'd64' => 'QmFyZSByZXF1ZXN0IHBhcmFtZXRlciBsb2dzIHRoZSBjYWxsZXIgaW4gYXMgdGhlIGZpcnN0IGFkbWluaXN0cmF0b3I=',
+  ),
+  21 => 
+  array (
+    'id' => 'php_backdoor_upload_client_name',
+    'severity' => 'critical',
+    'category' => 'backdoor',
+    'p64' => 'XGIoY29weXxtb3ZlX3VwbG9hZGVkX2ZpbGUpXHMqXChccypcJF9GSUxFU1xzKlxbW15cXV17MSw0MH1cXVxzKlxbW15cXV17MSw0MH1cXVxzKixccypcJF9GSUxFU1xzKlxb',
+    'd64' => 'VXBsb2FkZWQgZmlsZSBzdG9yZWQgdW5kZXIgdGhlIG5hbWUgdGhlIGNsaWVudCBzZW50',
+  ),
+  22 => 
+  array (
+    'id' => 'php_backdoor_seo_cloaking_bot_echo',
+    'severity' => 'high',
+    'category' => 'backdoor',
+    'p64' => 'aWZccypcKChbXns7XXswLDIwMH1bXmEtens7XSk/KChnb29nbGV8YmluZ3x5YW5kZXh8ZHVja2R1Y2t8YmFpZHV8c2x1cnB8YWhyZWZzfHNlbXJ1c2h8YXBwbGV8ZmFjZSk/Ym90cz98Y3Jhd2xcdyp8c3BpZGVyKShbXmEtens7XVteeztdezAsMjAwfSk/XClccypce1xzKihpZlxzKlwoXHMqXCRcdytccyo9XHMqQD8oXHcqZmV0Y2hcdyp8XHcqY3VybFx3KnxmaWxlX2dldF9jb250ZW50c3x3cF9yZW1vdGVfXHcrfFx3KmdldF91cmxcdyopXHMqXChbXjt7XXsxLDIwMH1cKVxzKlwpXHMqXHs/XHMqZWNob1xzK1wkXHcrfGVjaG9ccytAPyhmaWxlX2dldF9jb250ZW50c3x3cF9yZW1vdGVfcmV0cmlldmVfYm9keSlccypcKFteO117MSwyMDB9XCkpXHMqO1xzKihleGl0fGRpZSlcYg==',
+    'd64' => 'Q3Jhd2xlciBjaGVjayBzZXJ2ZXMgcmVtb3RlbHkgZmV0Y2hlZCBjb250ZW50IGFuZCBzdG9wcyAoU0VPIGNsb2FraW5nKQ==',
+  ),
+  23 => 
+  array (
+    'id' => 'php_backdoor_hex2bin_strrev_base64',
+    'severity' => 'critical',
+    'category' => 'backdoor',
+    'p64' => 'aGV4MmJpblxzKlwoXHMqc3RycmV2XHMqXChccypiYXNlNjRfZGVjb2RlXHMqXCg=',
+    'd64' => 'UGF5bG9hZCB1bnBhY2tlZCB0aHJvdWdoIGJhc2U2NCwgcmV2ZXJzYWwgYW5kIGhleCBkZWNvZGluZw==',
+  ),
 );

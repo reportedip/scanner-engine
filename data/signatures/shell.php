@@ -40,4 +40,38 @@ return array (
     'p64' => 'cG9wZW5ccypcKA==',
     'd64' => 'UGlwZSBvcGVuIHRvIGNvbW1hbmQ=',
   ),
+  3 => 
+  array (
+    'id' => 'php_shell_proc_open_sh_array',
+    'severity' => 'high',
+    'category' => 'shell',
+    'p64' => 'cHJvY19vcGVuXHMqXChccyooYXJyYXlccypcKHxcWylccypbJyJdXC9iaW5cLyhiYSk/c2hbJyJdXHMqLFxzKlsnIl0tbD9jWyciXVxzKixccypcJA==',
+    'd64' => 'U2hlbGwgc3RhcnRlZCB3aXRoIGEgY29tbWFuZCBmcm9tIGEgdmFyaWFibGU=',
+  ),
+  4 => 
+  array (
+    'id' => 'php_webshell_xfm_marker',
+    'severity' => 'critical',
+    'category' => 'shell',
+    'raw' => true,
+    'p64' => 'eEZNXHMqLVxzKkZpbGVccytNYW5hZ2Vy',
+    'd64' => 'TWFya2VyIG9mIGEga25vd24gZmlsZSBtYW5hZ2VyIHdlYiBzaGVsbA==',
+  ),
+  5 => 
+  array (
+    'id' => 'php_webshell_gbl_marker',
+    'severity' => 'critical',
+    'category' => 'shell',
+    'raw' => true,
+    'p64' => 'KHRcLm1lXC9HQkxcYnxtb2RccytieVxzK0dCTFxifG5naW54XHMrXChhcGFjaGVccyt2XC5cZCtccytOZ2lueFwpKQ==',
+    'd64' => 'TWFya2VyIG9mIGEga25vd24gd2ViIHNoZWxsIGZhbWlseSB3aXRoIGEgZmFrZSA0MDMgbG9naW4=',
+  ),
+  6 => 
+  array (
+    'id' => 'php_webshell_web_console',
+    'severity' => 'critical',
+    'category' => 'shell',
+    'p64' => 'KD8taTpcJE5PX0xPR0lOKVxzKj1ccyoodHJ1ZXxmYWxzZSlccyo7',
+    'd64' => 'QnJvd3NlciBzaGVsbCBjb25zb2xlIHdpdGggaXRzIGxvZ2luIHNldHRpbmdz',
+  ),
 );

@@ -133,9 +133,9 @@ final class ChecksumsCommandTest extends FindingsCliTestCase {
 		);
 		$this->answers = array( 'api.wordpress.org/core' => array( 500, '' ) );
 
-		self::assertSame( ExitCode::CLEAN, $this->verify() );
+		self::assertSame( ExitCode::UNREACHABLE, $this->verify(), 'nothing modified, but core was not checked' );
 
-		self::assertSame( array( 'package', 'version', 'status', 'modified_files' ), FakeWpCli::$tables[0]['fields'] );
+		self::assertSame( array( 'package', 'version', 'status', 'modified_files', 'added_files', 'reason' ), FakeWpCli::$tables[0]['fields'] );
 		self::assertSame(
 			array(
 				'core'        => array( '6.8', 'unreachable', 0 ),
@@ -229,6 +229,85 @@ final class ChecksumsCommandTest extends FindingsCliTestCase {
 	}
 
 	/**
+	 * A PHP file in wp-admin or wp-includes that the release does not ship is named as added and makes core modified; a log
+	 * file there is no code and stays out.
+	 *
+	 * @return void
+	 */
+	public function test_checksums_core_names_an_added_php_file(): void {
+		$this->createFile( 'wp-includes/shipped-core.php', 'original' );
+		$this->createFile( 'wp-admin/dropped-shell.php', '<?php // not in the release' );
+		$this->createFile( 'wp-admin/error_log', 'PHP Warning: written by the host' );
+		$this->answers = array(
+			'api.wordpress.org/core' => array( 200, (string) json_encode( array( 'checksums' => array( 'wp-includes/shipped-core.php' => md5( 'original' ) ) ) ) ),
+		);
+
+		self::assertSame( ExitCode::FINDINGS, $this->verify( array( 'core' => true ) ) );
+
+		self::assertSame( 'modified', $this->rows()['core']['status'] );
+		self::assertSame( 0, $this->rows()['core']['modified_files'] );
+		self::assertStringContainsString( 'core: not in the release ', $this->output() );
+		self::assertStringContainsString( 'wp-admin/dropped-shell.php', $this->output() );
+		self::assertStringNotContainsString( 'error_log', $this->output() );
+	}
+
+	/**
+	 * Every file PHP runs counts as added (.phtml, .phar, a .l10n.php outside the language folders, a symlink to PHP, any
+	 * other PHP inside them); only the .l10n.php language packs in wp-includes/languages and WP_LANG_DIR stay out. Runs in
+	 * its own process, so WP_LANG_DIR stays undefined for the other tests.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 *
+	 * @return void
+	 */
+	public function test_checksums_core_added_files_skip_language_packs(): void {
+		define( 'WP_LANG_DIR', ABSPATH . 'wp-admin/lang-pack-test' );
+		$this->createFile( 'wp-includes/shipped-core.php', 'original' );
+		$this->createFile( 'wp-includes/drop.phtml', '<?php // phtml' );
+		$this->createFile( 'wp-admin/drop.phar', 'phar' );
+		$this->createFile( 'wp-includes/drop.l10n.php', '<?php return array();' );
+		$this->createFile( 'wp-includes/languages/de_DE.l10n.php', '<?php return array();' );
+		$this->createFile( 'wp-includes/languages/shell.php', '<?php // dropped' );
+		$this->createFile( 'wp-admin/lang-pack-test/admin-de_DE.l10n.php', '<?php return array();' );
+		$this->createFile( 'wp-admin/lang-pack-test/drop.php', '<?php // dropped' );
+		$this->createFile( 'link-target.php', '<?php // outside' );
+		$link   = ABSPATH . 'wp-includes/linked.php';
+		$linked = @symlink( ABSPATH . 'link-target.php', $link );
+		$this->answers = array(
+			'api.wordpress.org/core' => array( 200, (string) json_encode( array( 'checksums' => array( 'wp-includes/shipped-core.php' => md5( 'original' ) ) ) ) ),
+		);
+
+		self::assertSame( ExitCode::FINDINGS, $this->verify( array( 'core' => true ) ) );
+		if ( $linked ) {
+			@unlink( $link );
+		}
+
+		$output = $this->output();
+		foreach ( array( 'wp-includes/drop.phtml', 'wp-admin/drop.phar', 'wp-includes/drop.l10n.php', 'wp-includes/languages/shell.php', 'wp-admin/lang-pack-test/drop.php' ) as $added ) {
+			self::assertStringContainsString( $added, $output );
+		}
+		if ( $linked ) {
+			self::assertStringContainsString( 'wp-includes/linked.php', $output, 'a symlink to a PHP file counts' );
+		}
+		self::assertStringNotContainsString( 'languages/de_DE.l10n.php', $output );
+		self::assertStringNotContainsString( 'admin-de_DE.l10n.php', $output );
+	}
+
+	/**
+	 * Nothing modified and one package unreachable exits with 3, so a monitoring script can tell it from a clean run.
+	 *
+	 * @return void
+	 */
+	public function test_checksums_unreachable_plugin_exits_three(): void {
+		$this->plugins = array( 'demo-down/demo.php' => array( 'Version' => '1.0' ) );
+		$this->answers = array( 'plugin-checksums/demo-down/1.0' => array( 503, '' ) );
+
+		self::assertSame( ExitCode::UNREACHABLE, $this->verify( array( 'plugin' => 'demo-down' ) ) );
+		self::assertSame( 'unreachable', $this->rows()['plugin:demo-down']['status'] );
+	}
+
+	/**
 	 * A plugin that is not installed exits with 2 before any request goes out.
 	 *
 	 * @return void
@@ -239,5 +318,41 @@ final class ChecksumsCommandTest extends FindingsCliTestCase {
 		self::assertSame( ExitCode::NOT_STARTED, $this->verify( array( 'plugin' => 'ghost' ) ) );
 		self::assertStringContainsString( 'The plugin ghost is not installed', $this->output() );
 		self::assertSame( array(), FakeWpCli::$tables );
+	}
+	/**
+	 * Without a theme provider a theme is no_checksums with the reason no_provider, nothing is requested for it and one
+	 * line says that themes are checked for findings only; the host can extend that line.
+	 *
+	 * @return void
+	 */
+	public function test_theme_without_provider_is_checked_for_findings_only(): void {
+		$theme = new class() {
+
+			/**
+			 * Header value.
+			 *
+			 * @param string $key Header.
+			 * @return string
+			 */
+			public function get( string $key ): string {
+				return 'Version' === $key ? '1.2' : '';
+			}
+
+			/**
+			 * No parent.
+			 *
+			 * @return false
+			 */
+			public function parent() {
+				return false;
+			}
+		};
+		Functions\when( 'wp_get_themes' )->justReturn( array( 'twentytwentyfour' => $theme ) );
+		\Brain\Monkey\Filters\expectApplied( ChecksumsCommand::THEME_NOTE_FILTER )->once()->andReturn( 'Themes only for findings, see the plans.' );
+
+		self::assertSame( 0, $this->verify( array( 'theme' => 'twentytwentyfour' ) ) );
+		$row = $this->rows()['theme:twentytwentyfour'];
+		self::assertSame( array( 'no_checksums', 'no_provider' ), array( $row['status'], $row['reason'] ) );
+		self::assertStringContainsString( 'Themes only for findings, see the plans.', $this->output() );
 	}
 }

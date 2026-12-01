@@ -59,7 +59,7 @@ class ScanController {
 
 	/**
 	 * At most this many flagged plugins and themes are queued for checksums per scan, the most affected first; core is
-	 * always fetched. Only plugins get a request, wordpress.org has no theme checksums. The files of the others stay
+	 * always fetched. A theme gets a request only from the theme provider of the host. The files of the others stay
 	 * unverified; their checksums come with a later scan, after these are cached.
 	 */
 	public const MAX_VERIFY_SLUGS_PER_SCAN = 30;
@@ -957,21 +957,55 @@ class ScanController {
 
 		/**
 		 * wordpress.org did not answer: files a checksum could have cleared wait for the next scan instead of counting as
-		 * signature verdicts. Uploads, root and mu-plugins files have no checksum either way. The verifier decides what the
-		 * reason means; the NullVerifier makes them unverified.
+		 * signature verdicts. Only a file wordpress.org could vouch for qualifies: a core path of the release, or a plugin path
+		 * of a set it delivered before. A foreign file in a package folder, uploads, root, mu-plugins and premium code have no
+		 * checksum either way, and a strong class (backdoor, web shell, feed hash) never waits. The verifier decides what the
+		 * reason means; the NullVerifier makes them unverified and caps them at medium.
 		 */
 		if ( method_exists( $this->whitelistManager, 'has_checksum_outage' ) && $this->whitelistManager->has_checksum_outage( $slugKey ) ) {
 			foreach ( $kept as $index => $file ) {
 				$relative = (string) ( $file['file'] ?? '' );
-				if ( $this->slugKeyForPath( $relative ) === $slugKey && ( $slugKey !== 'core' || preg_match( '#^wp-(admin|includes)/#', $relative ) === 1 ) ) {
+				if (
+					$this->slugKeyForPath( $relative ) === $slugKey
+					&& ( $slugKey !== 'core' || preg_match( '#^wp-(admin|includes)/#', $relative ) === 1 )
+					&& ! self::hasStrongClassMatch( $file )
+					&& ( ! method_exists( $this->whitelistManager, 'is_known_package_path' ) || $this->whitelistManager->is_known_package_path( FindingShape::absolutePathFor( $relative ) ) )
+				) {
 					$kept[ $index ]['verify_reason'] = 'checksums_unavailable';
 				}
+			}
+			if ( method_exists( $this->whitelistManager, 'get_checksum_outage_reason' ) && '' !== $this->whitelistManager->get_checksum_outage_reason() ) {
+				$state['checksum_outage_reason'] = $this->whitelistManager->get_checksum_outage_reason();
 			}
 		}
 
 		$state['suspicious_files'] = $kept;
 
 		return $state;
+	}
+
+	/**
+	 * Signature categories whose hit never waits for the checksums: code that runs what an attacker sends.
+	 *
+	 * @var array<int, string>
+	 */
+	private const STRONG_CATEGORIES = array( 'backdoor', 'shell' );
+
+	/**
+	 * Whether a file finding carries a hash of the malware feed, a signature of a strong category or the scan_aborted marker
+	 * of a file the scan died on (no checksum can clear a file that was never read).
+	 *
+	 * @param array<string, mixed> $file File finding.
+	 * @return bool
+	 */
+	private static function hasStrongClassMatch( array $file ): bool {
+		foreach ( (array) ( $file['matches'] ?? array() ) as $match ) {
+			if ( is_array( $match ) && ( in_array( $match['type'] ?? '', array( 'feed_confirmed_malware', 'scan_aborted' ), true ) || in_array( $match['category'] ?? '', self::STRONG_CATEGORIES, true ) ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -1111,6 +1145,18 @@ class ScanController {
 		$skipped = is_array( $state['checksum_slugs_skipped'] ?? null ) ? count( $state['checksum_slugs_skipped'] ) : 0;
 		if ( $skipped > 0 ) {
 			$summary['checksums_pending'] = $skipped;
+		}
+
+		/** Additive like checksums_pending: findings wordpress.org could have cleared, and why its checksums did not arrive. */
+		$unavailable = 0;
+		foreach ( is_array( $state['suspicious_files'] ?? null ) ? $state['suspicious_files'] : array() as $file ) {
+			if ( is_array( $file ) && 'checksums_unavailable' === ( $file['verify_reason'] ?? '' ) ) {
+				++$unavailable;
+			}
+		}
+		if ( $unavailable > 0 ) {
+			$summary['checksums_unavailable']        = $unavailable;
+			$summary['checksums_unavailable_reason'] = (string) ( $state['checksum_outage_reason'] ?? '' );
 		}
 
 		return $summary;

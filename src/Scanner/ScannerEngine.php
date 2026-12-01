@@ -271,9 +271,9 @@ class ScannerEngine {
 	/**
 	 * Applies the false positive severity rules to the matches of a file:
 	 *
-	 * 1. If the file sits in a wp.org verified plugin slug
-	 *    (checksum set present) but its hash is unknown or differs there (locally modified or extra file) AND only signature
-	 *    matches exist => cap every match severity at 'medium'.
+	 * 1. If the checksum set of its plugin or theme lists exactly this path but the hash differs (locally modified) AND only
+	 *    signature matches of no strong category exist => cap every match severity at 'medium'. A file the set does not list
+	 *    keeps its severity.
 	 * 2. Obfuscation heuristic matches (long_line_obfuscation,
 	 *    binary_string) without a signature match => cap at 'low', also in combination with the uploads location.
 	 *    Heuristics do not confirm each other.
@@ -349,15 +349,42 @@ class ScannerEngine {
 			&& $this->whitelist_manager
 			&& method_exists( $this->whitelist_manager, 'has_checksums_for_path' )
 			&& $this->whitelist_manager->has_checksums_for_path( $file_path )
+			&& method_exists( $this->whitelist_manager, 'is_known_package_path' )
+			&& $this->whitelist_manager->is_known_package_path( $file_path )
+			&& ! self::has_strong_match( $matches )
 		) {
 			/**
-			 * Rule 1: the slug is verifiable on wp.org and only this file hash is unknown or differs, so a local modification is
-			 * more likely than malware: cap at 'medium'.
+			 * Rule 1: the set of the package lists exactly this path and only its hash differs, so a local modification is more
+			 * likely than malware: cap at 'medium'. A file the set does not list (dropped into the folder) and a hit of a strong
+			 * category keep their severity.
 			 */
 			return $this->cap_match_severities( $matches, 'medium' );
 		}
 
 		return $matches;
+	}
+
+	/**
+	 * Signature categories that are never capped by Rule 1: code that runs what an attacker sends.
+	 *
+	 * @var array<int, string>
+	 */
+	private const STRONG_CATEGORIES = array( 'backdoor', 'shell' );
+
+	/**
+	 * Whether a match is a feed hash, the scan_aborted marker or a signature of a strong category.
+	 *
+	 * @param array<int, array<string, mixed>> $matches Matches.
+	 * @return bool
+	 */
+	private static function has_strong_match( array $matches ): bool {
+		foreach ( $matches as $match ) {
+			if ( in_array( $match['type'] ?? '', array( 'feed_confirmed_malware', 'scan_aborted' ), true ) || in_array( $match['category'] ?? '', self::STRONG_CATEGORIES, true ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -434,10 +461,11 @@ class ScannerEngine {
 
 			/**
 			 * Do not give up at the first hit: if it sits in a comment, the real code can follow further down. 'raw' signatures
-			 * target string contents (encodings, shell markers) and apply everywhere. The first 25 hits are read one by one from
-			 * where the last one ended, as preg_match_all() would list them, without building the list of every hit (5 MB of a
-			 * short pattern are a million hits and several hundred MB). The pattern whitelist loops over every pattern, so it is
-			 * asked only after a hit; hits are rare.
+			 * target string contents (encodings, shell markers) and apply everywhere. The first 25 hits are read one by one, the
+			 * next search starting one byte after the start of the last hit, not after its end: a hit of a pattern spanning
+			 * several lines that starts in a comment would otherwise swallow the real code behind it. No list of every hit is
+			 * built (5 MB of a short pattern are a million hits and several hundred MB). The pattern whitelist loops over every
+			 * pattern, so it is asked only after a hit; hits are rare.
 			 */
 			$matched = null;
 			$offset  = 0;
@@ -449,7 +477,7 @@ class ScannerEngine {
 					$matched = array( $hit[0] );
 					break;
 				}
-				$offset = $hit[0][1] + max( 1, strlen( $hit[0][0] ) );
+				$offset = $hit[0][1] + 1;
 			}
 			if ( $matched !== null ) {
 				$line_number = $this->get_line_number( $content, $matched[0][1] );
@@ -482,6 +510,7 @@ class ScannerEngine {
 				$matches[] = array(
 					'type'        => $signature_id,
 					'severity'    => isset( $signature['severity'] ) ? $signature['severity'] : 'medium',
+					'category'    => isset( $signature['category'] ) ? (string) $signature['category'] : '',
 					'line'        => $line_number,
 					'context'     => $context,
 					'description' => isset( $signature['description'] ) ? $signature['description'] : 'Suspicious pattern detected',

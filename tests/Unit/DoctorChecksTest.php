@@ -144,7 +144,7 @@ final class DoctorChecksTest extends CliTestCase {
 	public function test_rows_have_a_fixed_shape_and_order(): void {
 		$rows = Doctor::checks( $this->controller(), 'wp my-scanner' );
 
-		self::assertSame( array( 'php', 'storage', 'wporg', 'cron', 'last_scan', 'verifier', 'open_findings' ), array_column( $rows, 'id' ) );
+		self::assertSame( array( 'php', 'storage', 'wporg', 'themes', 'cron', 'last_scan', 'verifier', 'open_findings' ), array_column( $rows, 'id' ) );
 		foreach ( $rows as $row ) {
 			self::assertSame( array( 'id', 'status', 'detail', 'next' ), array_keys( $row ), $row['id'] );
 			self::assertContains( $row['status'], array( 'ok', 'warn', 'fail' ), $row['id'] );
@@ -291,7 +291,7 @@ final class DoctorChecksTest extends CliTestCase {
 		$rows = Doctor::checks( $this->controller(), 'wp my-scanner' );
 
 		self::assertSame( array( array(), 'wp my-scanner' ), $seen, 'the filter starts empty and gets the command prefix' );
-		self::assertSame( array( 'php', 'storage', 'wporg', 'cron', 'last_scan', 'verifier', 'open_findings', 'feed', 'extra' ), array_column( $rows, 'id' ) );
+		self::assertSame( array( 'php', 'storage', 'wporg', 'themes', 'cron', 'last_scan', 'verifier', 'open_findings', 'feed', 'extra' ), array_column( $rows, 'id' ) );
 		$by_id = array_column( $rows, null, 'id' );
 		self::assertSame(
 			array(
@@ -452,7 +452,42 @@ final class DoctorChecksTest extends CliTestCase {
 		foreach ( array( 'no list', null, 42 ) as $result ) {
 			Filters\expectApplied( 'reportedip_scanner_doctor_checks' )->once()->andReturn( $result );
 
-			self::assertSame( array( 'php', 'storage', 'wporg', 'cron', 'last_scan', 'verifier', 'open_findings' ), array_column( Doctor::checks( $this->controller(), 'wp my-scanner' ), 'id' ) );
+			self::assertSame( array( 'php', 'storage', 'wporg', 'themes', 'cron', 'last_scan', 'verifier', 'open_findings' ), array_column( Doctor::checks( $this->controller(), 'wp my-scanner' ), 'id' ) );
 		}
+	}
+	/**
+	 * The theme row: without a theme provider themes are checked for findings only, with one it counts the themes with a
+	 * cached set and sends nothing.
+	 *
+	 * @return void
+	 */
+	public function test_theme_row_names_the_theme_checksums(): void {
+		$rows = array_column( Doctor::checks( $this->controller(), 'wp my-scanner' ), null, 'id' );
+		self::assertSame( 'ok', $rows['themes']['status'] );
+		self::assertSame( 'Themes are checked for findings only; theme checksums need the Business plan', $rows['themes']['detail'] );
+		Filters\expectApplied( 'reportedip_scanner_theme_checksums_note' )->once()->with( $rows['themes']['detail'], 'doctor' )->andReturn( 'Themes are checked for findings.' );
+		self::assertSame( 'Themes are checked for findings.', array_column( Doctor::checks( $this->controller(), 'wp my-scanner' ), null, 'id' )['themes']['detail'], 'a host words the row itself' );
+
+		Functions\when( 'wp_get_themes' )->justReturn( array() );
+		$manager = new \ReportedIP\Scanner\Engine\Whitelist\WhitelistManager();
+		$manager->set_theme_checksums_provider(
+			new class() implements \ReportedIP\Scanner\Engine\Contracts\ThemeChecksumsInterface {
+
+				/**
+				 * Never asked by the doctor.
+				 *
+				 * @param string $slug    Theme.
+				 * @param string $version Version.
+				 * @return array{status: string}
+				 */
+				public function themeChecksums( string $slug, string $version ): array {
+					throw new \LogicException( 'the doctor must not ask' );
+				}
+			}
+		);
+		$controller = new ScanController( null, null, $manager );
+		$row        = array_column( Doctor::checks( $controller, 'wp my-scanner' ), null, 'id' )['themes'];
+		self::assertSame( 'ok', $row['status'] );
+		self::assertStringStartsWith( 'Theme checksums on: 0 of 0 themes', $row['detail'] );
 	}
 }

@@ -180,13 +180,14 @@ final class NotificationManagerTest extends TestCase {
 
 		self::assertCount( 2, $this->mails );
 		[, $subject, $body] = $this->mails[0];
-		self::assertStringContainsString( '[DRINGEND]', $subject );
-		self::assertStringContainsString( 'kunde.example', $subject );
+		self::assertSame( '[kunde.example] Malware Scanner: bestätigter Fund in 1 Datei', $subject );
 
-		self::assertStringContainsString( '1. Ändern Sie die Passwörter', $body );
-		self::assertStringContainsString( 'Löschen Sie noch keine Dateien', $body );
-		self::assertStringContainsString( 'Backup', $body );
-		self::assertStringContainsString( '4. Prüfen Sie die Funde im Dashboard von Test Brand.', $body );
+		self::assertStringContainsString( 'Der letzte Scan von kunde.example hat 1 neuen Fund ergeben.', $body );
+		self::assertStringContainsString( "Wie sicher:\n  - Bestätigt: 1.", $body );
+		self::assertStringContainsString( '1. Prüfen Sie die Funde im Dashboard von Test Brand.', $body );
+		self::assertStringContainsString( '2. Machen Sie vor jeder Änderung ein Backup', $body );
+		self::assertStringContainsString( '3. Bereinigen Sie die bestätigten Funde', $body );
+		self::assertStringContainsString( '4. Ändern Sie danach die Passwörter', $body );
 
 		self::assertStringContainsString( 'Sicherheitsbericht', $body );
 		self::assertStringContainsString( 'Neue Funde seit der letzten Prüfung:', $body );
@@ -194,8 +195,8 @@ final class NotificationManagerTest extends TestCase {
 
 	/**
 	 * A critical signature hit without a malware verdict keeps its escalation level but reads as a review request: no
-	 * attack, no team, no reply. The way to the findings names the host brand and its WP-CLI prefix. Only a verdict of the
-	 * central service brings the urgent wording.
+	 * attack, no team, no reply, no passwords. The way to the findings names the host brand and its WP-CLI prefix. Only a
+	 * verdict of the central service brings the steps for confirmed findings, and never alarm words or capitals.
 	 *
 	 * @return void
 	 */
@@ -230,24 +231,24 @@ final class NotificationManagerTest extends TestCase {
 		[, $signatureSubject, $signatureBody] = $this->mails[0];
 		[, $verdictSubject, $verdictBody]     = $this->mails[2];
 
-		self::assertStringNotContainsString( '[DRINGEND]', $signatureSubject );
-		self::assertStringContainsString( '[Sicherheitsbericht]', $signatureSubject );
-		self::assertStringNotContainsString( 'Angriff', $signatureBody );
+		self::assertSame( '[kunde.example] Malware Scanner: 1 Datei zu prüfen', $signatureSubject );
+		self::assertStringContainsString( 'Unbestätigt: 1.', $signatureBody );
 		self::assertStringNotContainsString( 'Passwörter', $signatureBody );
-		self::assertStringContainsString( 'Prüfen Sie die Funde im Dashboard von Test Brand oder mit `wp scanner-test findings list`.', $signatureBody );
+		self::assertStringContainsString( '1. Prüfen Sie die Funde im Dashboard von Test Brand oder mit `wp scanner-test findings list`.', $signatureBody );
 
-		self::assertStringContainsString( '[DRINGEND]', $verdictSubject );
-		self::assertStringContainsString( '1. Ändern Sie die Passwörter', $verdictBody );
-		foreach ( array( $signatureBody, $verdictBody ) as $body ) {
-			self::assertStringNotContainsString( 'Team', $body );
-			self::assertStringNotContainsString( 'Antworten Sie', $body );
-			self::assertStringNotContainsString( 'Rücksprache', $body );
+		self::assertSame( '[kunde.example] Malware Scanner: bestätigter Fund in 1 Datei', $verdictSubject );
+		self::assertStringContainsString( 'Ändern Sie danach die Passwörter', $verdictBody );
+		foreach ( array( $signatureSubject, $verdictSubject, $signatureBody, $verdictBody ) as $text ) {
+			foreach ( array( 'Angriff', 'DRINGEND', 'Team', 'Antworten Sie', 'Rücksprache', '!', 'Sicherheitswarnung' ) as $word ) {
+				self::assertStringNotContainsString( $word, $text );
+			}
+			self::assertSame( 0, preg_match( '/\b[A-ZÄÖÜ]{4,}\b/u', (string) strstr( $text . '=====', '=====', true ) ), 'no words in capitals before the report' );
 		}
 	}
 
 	/**
 	 * Malware the feed confirmed stays reportable when the verification round trip failed afterwards (unverified): the
-	 * verdict is already there, and the mail is the urgent one.
+	 * verdict is already there, and the mail names the confirmed finding.
 	 *
 	 * @return void
 	 */
@@ -283,7 +284,7 @@ final class NotificationManagerTest extends TestCase {
 
 		self::assertSame( 'immediate', $result['mail'] );
 		[, $subject, $body ] = $this->mails[0];
-		self::assertStringContainsString( '[Sicherheitswarnung] Bestätigte Malware', $subject );
+		self::assertSame( '[kunde.example] Malware Scanner: bestätigter Fund in 1 Datei', $subject );
 		self::assertStringContainsString( 'wp-content/plugins/x/evil.php', $body );
 		self::assertStringNotContainsString( 'unchecked.php', $body, 'an unverified finding without a verdict stays out' );
 	}
@@ -473,7 +474,7 @@ final class NotificationManagerTest extends TestCase {
 		self::assertSame( array( 'new_high_critical' ), $result['reasons'] );
 
 		[, $subject, $body] = $this->mails[0];
-		self::assertStringNotContainsString( '[DRINGEND]', $subject );
+		self::assertSame( '[kunde.example] Malware Scanner: 1 Datei zu prüfen', $subject );
 		self::assertStringContainsString( 'Neue Funde seit der letzten Prüfung:', $body );
 		self::assertStringContainsString( 'wp-content/plugins/x/evil.php', $body );
 		self::assertStringContainsString( '(Schweregrad: hoch)', $body );
@@ -571,9 +572,63 @@ final class NotificationManagerTest extends TestCase {
 		self::assertSame( array( 'new_high_critical' ), $result['reasons'] );
 
 		[, $subject, $body] = $this->mails[0];
-		self::assertStringNotContainsString( '[DRINGEND]', $subject );
-		self::assertStringContainsString( '[Sicherheitsbericht]', $subject );
-		self::assertStringContainsString( 'keine bestätigte Malware', $body );
+		self::assertSame( '[kunde.example] Malware Scanner: 1 Datei zu prüfen', $subject );
+		self::assertStringContainsString( 'Unbestätigt: 1. Eine Signatur oder Heuristik hat angeschlagen.', $body );
+		self::assertStringContainsString( '2. Prüfen Sie bei einem unbestätigten Fund', $body );
+		self::assertStringNotContainsString( 'Bestätigt: ', $body );
+	}
+
+	/**
+	 * A file the scan stopped at, and nothing else, gets its own subject and the step for an unchecked file. Next to
+	 * another finding it is counted as unchecked and the subject asks for a review.
+	 *
+	 * @return void
+	 */
+	public function test_a_file_the_scan_stopped_at_is_named_unchecked(): void {
+		$this->recordMails();
+		$this->ledger->shouldReceive( 'markNotified' )->twice();
+		$scan = array(
+			'suspicious_files' => array(
+				array(
+					'file'    => 'wp-content/uploads/stopper.php',
+					'matches' => array(
+						array(
+							'type'     => 'scan_aborted',
+							'severity' => 'high',
+						),
+					),
+				),
+				array(
+					'file'    => 'wp-content/plugins/x/evil.php',
+					'matches' => array(
+						array(
+							'type'     => 'php_eval',
+							'severity' => 'high',
+						),
+					),
+				),
+			),
+		);
+		$stopper = $this->newEntry(
+			array(
+				'severity'            => 'high',
+				'path_or_identifiers' => array( 'wp-content/uploads/stopper.php' ),
+			)
+		);
+
+		$this->manager()->dispatch( $scan, array( 'new' => array( $stopper ) ), 'file', $this->settings() );
+		$this->manager()->dispatch( $scan, array( 'new' => array( $stopper, $this->newEntry( array( 'severity' => 'high' ) ) ) ), 'file', $this->settings() );
+
+		[, $alone, $aloneBody] = $this->mails[0];
+		self::assertSame( '[kunde.example] Malware Scanner: Scan an 1 Datei angehalten', $alone );
+		self::assertStringContainsString( 'Ungeprüft: 1. Der Scan ist an der Datei stehen geblieben', $aloneBody );
+		self::assertStringContainsString( '2. Sehen Sie sich eine ungeprüfte Datei selbst an.', $aloneBody );
+		self::assertStringNotContainsString( 'Unbestätigt', $aloneBody );
+
+		[, $mixed, $mixedBody] = $this->mails[2];
+		self::assertSame( '[kunde.example] Malware Scanner: 2 Dateien zu prüfen', $mixed );
+		self::assertStringContainsString( 'Unbestätigt: 1.', $mixedBody );
+		self::assertStringContainsString( 'Ungeprüft: 1.', $mixedBody );
 	}
 
 	/**
@@ -606,9 +661,10 @@ final class NotificationManagerTest extends TestCase {
 		self::assertSame( 'immediate', $result['mail'] );
 
 		[, $subject, $body] = $this->mails[0];
-		self::assertStringContainsString( '[Sicherheitswarnung] Bestätigte Malware', $subject );
-		self::assertStringContainsString( 'ein Fund als Malware bestätigt', $body );
-		self::assertStringNotContainsString( 'keine bestätigte Malware', $body );
+		self::assertSame( '[kunde.example] Malware Scanner: bestätigter Fund in 1 Datei', $subject );
+		self::assertStringContainsString( 'Bestätigt: 1. Die zentrale Prüfung hat den Inhalt als Malware eingestuft.', $body );
+		self::assertStringNotContainsString( 'Machen Sie vor jeder Änderung ein Backup', $body, 'the evidence step belongs to the priority mail' );
+		self::assertStringNotContainsString( 'Unbestätigt', $body );
 	}
 
 	/**
@@ -875,8 +931,10 @@ final class NotificationManagerTest extends TestCase {
 		);
 
 		[, $subject, $body] = $this->mails[0];
-		self::assertSame( '[URGENT] Suspected attack: kunde.example', $subject );
-		self::assertStringContainsString( '1. Change the passwords of all administrator accounts', $body );
+		self::assertSame( '[kunde.example] Malware Scanner: confirmed finding in 1 file', $subject );
+		self::assertStringContainsString( 'The latest scan of kunde.example found 1 new finding.', $body );
+		self::assertStringContainsString( '  - Confirmed: 1. The central review classified the content as malware.', $body );
+		self::assertStringContainsString( '4. Then change the passwords of the administrator accounts', $body );
 		self::assertStringContainsString( 'New findings since the last check:', $body );
 		self::assertSame( 0, preg_match( '/[äöüß]/u', $body ), 'English source text has no umlauts' );
 	}
@@ -930,10 +988,10 @@ final class NotificationManagerTest extends TestCase {
 		self::assertCount( 2, $this->mails );
 
 		[, $subject, $body] = $this->mails[0];
-		self::assertStringContainsString( 'Wochenübersicht der offenen Funde', $subject );
-		self::assertStringContainsString( 'kunde.example', $subject );
-		self::assertStringContainsString( '--- KRITISCH (1) ---', $body );
-		self::assertStringContainsString( '--- MITTEL (1) ---', $body );
+		self::assertSame( '[kunde.example] Malware Scanner: Wochenübersicht der offenen Funde', $subject );
+		self::assertStringContainsString( "Kritisch (1):\n", $body );
+		self::assertStringContainsString( "Mittel (1):\n", $body );
+		self::assertStringNotContainsString( 'KRITISCH', $body );
 		self::assertStringContainsString( 'wp-content/uploads/shell.php', $body );
 		self::assertStringContainsString( 'erstmals gesehen: 01.07.2026', $body );
 		self::assertStringContainsString( 'In den letzten 7 Tagen erledigt: 1', $body );

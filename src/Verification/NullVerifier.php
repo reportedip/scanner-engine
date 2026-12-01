@@ -25,7 +25,9 @@ use ReportedIP\Scanner\Engine\ScanStatusEvaluator;
  * by the signature alone, so it counts as confirmed and is mailed. So does a file the scan stopped on (scan_aborted):
  * it stays a heuristic for the status, but is mailed as unconfirmed, because it can hide a hit. Every other finding
  * without a status becomes unverified and waits for the digest, and so does a strong hit the controller tagged
- * checksums_unavailable (its package checksums did not arrive and could have cleared it).
+ * checksums_unavailable (its package checksums did not arrive and could have cleared it). Such a finding is capped at medium:
+ * without the checksums the scanner cannot tell an original file from a changed one, and a host that cannot reach
+ * wordpress.org would otherwise show the signature hits of every unmodified plugin as high or critical.
  */
 final class NullVerifier implements VerifierInterface {
 
@@ -105,9 +107,28 @@ final class NullVerifier implements VerifierInterface {
 					: $this->isStrongDbFinding( $finding );
 				$findings[ $index ]['verify_status'] = $strong ? 'unknown' : ScanStatusEvaluator::VERIFY_UNVERIFIED;
 			}
+			if ( $signatures && is_array( $finding ) && 'checksums_unavailable' === ( $finding['verify_reason'] ?? '' ) ) {
+				$findings[ $index ]['matches'] = $this->capAtMedium( (array) ( $finding['matches'] ?? array() ) );
+			}
 		}
 
 		return $findings;
+	}
+
+	/**
+	 * Lowers high and critical matches to medium; a hash of the malware feed and the scan_aborted marker keep their severity.
+	 *
+	 * @param array<int|string, mixed> $matches Matches of a file finding.
+	 * @return array<int|string, mixed>
+	 */
+	private function capAtMedium( array $matches ): array {
+		foreach ( $matches as $index => $match ) {
+			if ( is_array( $match ) && ! in_array( $match['type'] ?? '', array( 'feed_confirmed_malware', 'scan_aborted' ), true ) && in_array( $match['severity'] ?? '', array( 'high', 'critical' ), true ) ) {
+				$matches[ $index ]['severity'] = 'medium';
+			}
+		}
+
+		return $matches;
 	}
 
 	/**

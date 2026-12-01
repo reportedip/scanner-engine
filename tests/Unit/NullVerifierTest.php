@@ -260,6 +260,44 @@ final class NullVerifierTest extends TestCase {
 	}
 
 	/**
+	 * A file wordpress.org could not vouch for in time is capped at medium, the scan_aborted marker never: no checksum
+	 * clears a file the scan never read.
+	 *
+	 * @return void
+	 */
+	public function test_checksum_outage_never_caps_scan_aborted(): void {
+		$state  = array(
+			'kind'             => ScanState::KIND_FILE,
+			'suspicious_files' => array(
+				array(
+					'file'          => 'wp-includes/known.php',
+					'verify_reason' => 'checksums_unavailable',
+					'matches'       => array(
+						array(
+							'type'     => 'php_obfuscate_eval_comment',
+							'severity' => 'critical',
+						),
+					),
+				),
+				array(
+					'file'          => 'wp-includes/died.php',
+					'verify_reason' => 'checksums_unavailable',
+					'matches'       => array(
+						array(
+							'type'     => 'scan_aborted',
+							'severity' => 'high',
+						),
+					),
+				),
+			),
+		);
+		$result = ( new NullVerifier() )->verifyFileFindings( $state );
+
+		self::assertSame( 'medium', $result['suspicious_files'][0]['matches'][0]['severity'] );
+		self::assertSame( 'high', $result['suspicious_files'][1]['matches'][0]['severity'] );
+	}
+
+	/**
 	 * The lookup step hands the state back untouched.
 	 *
 	 * @return void

@@ -25,14 +25,16 @@ use ReportedIP\Scanner\Engine\Settings;
  *
  * Decides from the ledger diff whether and which mail is sent:
  *
- * - Rule 2 (checked first): attack escalation. Many new findings, a new critical finding or an uploads cluster lead to a
- * priority mail. It speaks of a suspected attack with action steps only when the central service confirmed at least one
- * finding as malware; otherwise it reads like the rule 1 mail.
+ * - Rule 2 (checked first): escalation. Many new findings, a new critical finding or an uploads cluster lead to a
+ * priority mail. It adds the step that keeps the evidence only when the central service confirmed at least one finding
+ * as malware; otherwise it reads like the rule 1 mail.
  * - Rule 1: new high or critical findings lead to an immediate mail with a "new findings" block.
  * - Rule 3: only known findings lead to no mail.
  * - Rule 4: only new low or medium findings lead to no mail (they land in the weekly digest).
  *
- * All mails are plain text with a calm tone and no emojis; the texts are English with a German catalog.
+ * All mails are plain text and sober: a subject such as "[example.com] Malware Scanner: 2 files to review", no alarm
+ * words, capitals or emojis, then what was found, how certain it is and the next steps. The texts are English with
+ * bundled catalogs.
  */
 class NotificationManager {
 
@@ -166,9 +168,9 @@ class NotificationManager {
 		$host          = $this->getHost();
 
 		// translators: %s: host name of the website.
-		$subject = sprintf( __( 'Weekly overview of open findings: %s', 'reportedip-malware-scanner' ), $host );
+		$subject = sprintf( __( '[%s] Malware Scanner: weekly overview of open findings', 'reportedip-malware-scanner' ), $host );
 
-		$body = '=== ' . __( 'Weekly overview of open findings', 'reportedip-malware-scanner' ) . " ===\n\n";
+		$body = __( 'Weekly overview of open findings', 'reportedip-malware-scanner' ) . "\n\n";
 		// translators: %s: host name or address of the website.
 		$body .= sprintf( __( 'Website: %s', 'reportedip-malware-scanner' ), $host ) . "\n";
 		// translators: %d: number of open findings.
@@ -178,8 +180,7 @@ class NotificationManager {
 		$body .= "\n" . self::SEPARATOR . "\n\n";
 
 		foreach ( $this->groupBySeverity( $openEntries ) as $severity => $entries ) {
-			$label = $this->severityLabel( $severity );
-			$body .= '--- ' . ( function_exists( 'mb_strtoupper' ) ? mb_strtoupper( $label, 'UTF-8' ) : strtoupper( $label ) ) . ' (' . count( $entries ) . ") ---\n";
+			$body .= $this->severityLabel( $severity ) . ' (' . count( $entries ) . "):\n";
 			foreach ( $entries as $entry ) {
 				$firstSeen = (int) ( $entry['first_seen'] ?? 0 );
 				$dateLabel = $firstSeen > 0 ? date( 'd.m.Y', $firstSeen ) : __( 'unknown', 'reportedip-malware-scanner' );
@@ -374,10 +375,8 @@ class NotificationManager {
 	}
 
 	/**
-	 * Sends the priority mail on suspected attack.
-	 *
-	 * The attack wording with its password advice needs a malware verdict of the central service. Without one the
-	 * escalation stays, but the mail reads like the immediate review mail: a signature hit alone proves no attack.
+	 * Sends the priority mail. With a malware verdict of the central service it adds the step that keeps the evidence;
+	 * without one it reads like the immediate mail: a signature hit alone proves no attack.
 	 *
 	 * @param array<string, mixed>             $scanResult Scan result.
 	 * @param array<int, array<string, mixed>> $newEntries New entries.
@@ -385,32 +384,7 @@ class NotificationManager {
 	 * @param array<string, mixed>             $settings   Plugin-Settings.
 	 */
 	private function sendPriorityMail( array $scanResult, array $newEntries, string $kind, array $settings ): void {
-		if ( ! $this->hasFeedConfirmed( $newEntries ) ) {
-			$this->sendImmediateMail( $scanResult, $newEntries, $kind, $settings );
-			return;
-		}
-
-		$host = $this->getHost();
-
-		// translators: %s: host name of the website.
-		$subject = sprintf( __( '[URGENT] Suspected attack: %s', 'reportedip-malware-scanner' ), $host );
-
-		$body = __( 'Hello,', 'reportedip-malware-scanner' ) . "\n\n";
-		// translators: %s: host name of the website.
-		$body .= sprintf( __( 'During the latest security check of your website %s, several new suspicious findings were detected. The pattern of the findings points to a possible attack. Please stay calm. The following steps will clear things up quickly.', 'reportedip-malware-scanner' ), $host ) . "\n\n";
-		$body .= __( 'Please do the following now:', 'reportedip-malware-scanner' ) . "\n\n";
-		$body .= '1. ' . __( 'Change the passwords of all administrator accounts and of the FTP and database access.', 'reportedip-malware-scanner' ) . "\n";
-		$body .= '2. ' . __( 'Do not delete any files or content yet. They are needed to analyse what happened.', 'reportedip-malware-scanner' ) . "\n";
-		$body .= '3. ' . __( 'Create a full backup of the website so the current state is saved for the analysis.', 'reportedip-malware-scanner' ) . "\n";
-		$body .= '4. ' . $this->reviewHint() . "\n\n";
-		$body .= self::SEPARATOR . "\n\n";
-		$body .= $this->buildNewFindingsBlock( $newEntries );
-		$body .= self::SEPARATOR . "\n\n";
-		$body .= $this->buildReportBody( $scanResult, $kind );
-
-		if ( $this->sendMail( $subject, $body, $settings ) ) {
-			$this->ledger->markNotified( $this->fingerprintsOf( $newEntries ) );
-		}
+		$this->sendAlertMail( $scanResult, $newEntries, $kind, $settings, $this->hasFeedConfirmed( $newEntries ) );
 	}
 
 	/**
@@ -422,31 +396,25 @@ class NotificationManager {
 	 * @param array<string, mixed>             $settings   Plugin-Settings.
 	 */
 	private function sendImmediateMail( array $scanResult, array $newEntries, string $kind, array $settings ): void {
-		$host = $this->getHost();
+		$this->sendAlertMail( $scanResult, $newEntries, $kind, $settings, false );
+	}
 
-		if ( $this->hasFeedConfirmed( $newEntries ) ) {
-			/** At least one finding the central service confirmed as malware: clear warning. */
-			// translators: %s: host name of the website.
-			$subject = sprintf( __( '[Security warning] Confirmed malware: %s', 'reportedip-malware-scanner' ), $host );
+	/**
+	 * Builds and sends the alert mail: a plain subject, what was found, how certain each finding is (confirmed by the
+	 * central service, unconfirmed, unchecked because the scan stopped at the file) and the next steps for exactly these
+	 * groups. No alarm words and no capitals: the reader decides with the facts.
+	 *
+	 * @param array<string, mixed>             $scanResult Scan result.
+	 * @param array<int, array<string, mixed>> $newEntries New entries.
+	 * @param string                           $kind       Scan-Art.
+	 * @param array<string, mixed>             $settings   Plugin-Settings.
+	 * @param bool                             $evidence   Whether to add the step that keeps the evidence (priority mail
+	 *                                                     with a malware verdict).
+	 */
+	private function sendAlertMail( array $scanResult, array $newEntries, string $kind, array $settings, bool $evidence ): void {
+		list( $subject, $body ) = $this->composeAlert( $scanResult, $newEntries, $kind, $evidence );
 
-			$body = __( 'Hello,', 'reportedip-malware-scanner' ) . "\n\n";
-			// translators: %s: host name of the website.
-			$body .= sprintf( __( 'During the latest security check of your website %s, at least one confirmed malware finding was detected. Please review the report soon. Findings that are already known will not be reported again.', 'reportedip-malware-scanner' ), $host ) . "\n\n";
-		} else {
-			/** Only unconfirmed high or critical findings: phrase it in a de-escalating way. */
-			$subject = sprintf(
-				// translators: 1: number of new findings, 2: site name.
-				_n( '[Security report] %2$s: %1$d new finding to review', '[Security report] %2$s: %1$d new findings to review', count( $newEntries ), 'reportedip-malware-scanner' ),
-				count( $newEntries ),
-				get_bloginfo( 'name' )
-			);
-
-			$body = __( 'Hello,', 'reportedip-malware-scanner' ) . "\n\n";
-			// translators: %s: host name of the website.
-			$body .= sprintf( __( 'During the latest security check of your website %s, new findings were detected that need a review. They are not confirmed malware. Often they are false alarms from legitimate plugin functions. A review is still advisable. Findings that are already known will not be reported again.', 'reportedip-malware-scanner' ), $host ) . "\n\n";
-		}
-
-		$body .= $this->reviewHint() . "\n\n";
+		$body .= self::SEPARATOR . "\n\n";
 		$body .= $this->buildNewFindingsBlock( $newEntries );
 		$body .= self::SEPARATOR . "\n\n";
 		$body .= $this->buildReportBody( $scanResult, $kind );
@@ -454,6 +422,119 @@ class NotificationManager {
 		if ( $this->sendMail( $subject, $body, $settings ) ) {
 			$this->ledger->markNotified( $this->fingerprintsOf( $newEntries ) );
 		}
+	}
+
+	/**
+	 * Subject and opening of the alert mail.
+	 *
+	 * @param array<string, mixed>             $scanResult Scan result.
+	 * @param array<int, array<string, mixed>> $newEntries New entries.
+	 * @param string                           $kind       Scan-Art.
+	 * @param bool                             $evidence   Whether to add the step that keeps the evidence.
+	 * @return array{0: string, 1: string}
+	 */
+	private function composeAlert( array $scanResult, array $newEntries, string $kind, bool $evidence ): array {
+		$host   = $this->getHost();
+		$db     = FindingsLedger::KIND_DB === $kind;
+		$total  = count( $newEntries );
+		$counts = $this->certainty( $scanResult, $newEntries, $kind );
+
+		if ( $counts['confirmed'] > 0 ) {
+			$subject = $db
+				// translators: 1: host name of the website, 2: number of database entries.
+				? sprintf( _n( '[%1$s] Malware Scanner: confirmed finding in %2$d database entry', '[%1$s] Malware Scanner: confirmed findings in %2$d database entries', $counts['confirmed'], 'reportedip-malware-scanner' ), $host, $counts['confirmed'] )
+				// translators: 1: host name of the website, 2: number of files.
+				: sprintf( _n( '[%1$s] Malware Scanner: confirmed finding in %2$d file', '[%1$s] Malware Scanner: confirmed findings in %2$d files', $counts['confirmed'], 'reportedip-malware-scanner' ), $host, $counts['confirmed'] );
+		} elseif ( ! $db && $counts['unchecked'] === $total ) {
+			// translators: 1: host name of the website, 2: number of files.
+			$subject = sprintf( _n( '[%1$s] Malware Scanner: scan stopped at %2$d file', '[%1$s] Malware Scanner: scan stopped at %2$d files', $total, 'reportedip-malware-scanner' ), $host, $total );
+		} else {
+			$subject = $db
+				// translators: 1: host name of the website, 2: number of database entries.
+				? sprintf( _n( '[%1$s] Malware Scanner: %2$d database entry to review', '[%1$s] Malware Scanner: %2$d database entries to review', $total, 'reportedip-malware-scanner' ), $host, $total )
+				// translators: 1: host name of the website, 2: number of files.
+				: sprintf( _n( '[%1$s] Malware Scanner: %2$d file to review', '[%1$s] Malware Scanner: %2$d files to review', $total, 'reportedip-malware-scanner' ), $host, $total );
+		}
+
+		// translators: 1: host name of the website, 2: number of new findings.
+		$body  = sprintf( _n( 'The latest scan of %1$s found %2$d new finding.', 'The latest scan of %1$s found %2$d new findings.', $total, 'reportedip-malware-scanner' ), $host, $total ) . "\n\n";
+		$body .= __( 'How certain:', 'reportedip-malware-scanner' ) . "\n";
+		if ( $counts['confirmed'] > 0 ) {
+			// translators: %d: number of findings.
+			$body .= '  - ' . sprintf( __( 'Confirmed: %d. The central review classified the content as malware.', 'reportedip-malware-scanner' ), $counts['confirmed'] ) . "\n";
+		}
+		if ( $counts['unconfirmed'] > 0 ) {
+			// translators: %d: number of findings.
+			$body .= '  - ' . sprintf( __( 'Unconfirmed: %d. A signature or heuristic matched. This can also be legitimate code.', 'reportedip-malware-scanner' ), $counts['unconfirmed'] ) . "\n";
+		}
+		if ( $counts['unchecked'] > 0 ) {
+			// translators: %d: number of files.
+			$body .= '  - ' . sprintf( __( 'Unchecked: %d. The scan stopped at the file, so its content was not checked.', 'reportedip-malware-scanner' ), $counts['unchecked'] ) . "\n";
+		}
+
+		$steps = array( $this->reviewHint() );
+		if ( $counts['confirmed'] > 0 ) {
+			if ( $evidence ) {
+				$steps[] = __( 'Before you change anything, make a backup of the site in its current state. It shows how the content got there.', 'reportedip-malware-scanner' );
+			}
+			$steps[] = __( 'Clean up the confirmed findings: replace an affected file with a clean copy from its original source and remove content that does not belong to the site.', 'reportedip-malware-scanner' );
+			$steps[] = __( 'Then change the passwords of the administrator accounts and of the FTP and database access.', 'reportedip-malware-scanner' );
+		}
+		if ( $counts['unconfirmed'] > 0 ) {
+			$steps[] = __( 'For an unconfirmed finding, check whether it belongs to a plugin, theme or setting you use. If it is legitimate, allow it in the findings list so it is not reported again.', 'reportedip-malware-scanner' );
+		}
+		if ( $counts['unchecked'] > 0 ) {
+			$steps[] = __( 'For an unchecked file, look at it yourself. The scan stopped there, often because the file is very large or ended the PHP process. The next scan skips it and continues.', 'reportedip-malware-scanner' );
+		}
+
+		$body .= "\n" . __( 'Next steps:', 'reportedip-malware-scanner' ) . "\n";
+		foreach ( $steps as $index => $step ) {
+			$body .= ( $index + 1 ) . '. ' . $step . "\n";
+		}
+		$body .= "\n" . __( 'Findings that were already reported are not mailed again.', 'reportedip-malware-scanner' ) . "\n\n";
+
+		return array( $subject, $body );
+	}
+
+	/**
+	 * Counts the new entries by certainty: confirmed carries a malware verdict of the central service, unchecked is a file
+	 * the scan stopped at (its only match in the scan result is scan_aborted), everything else is unconfirmed.
+	 *
+	 * @param array<string, mixed>             $scanResult Scan result.
+	 * @param array<int, array<string, mixed>> $newEntries New entries.
+	 * @param string                           $kind       Scan-Art.
+	 * @return array{confirmed: int, unconfirmed: int, unchecked: int}
+	 */
+	private function certainty( array $scanResult, array $newEntries, string $kind ): array {
+		$aborted = array();
+		if ( FindingsLedger::KIND_FILE === $kind ) {
+			foreach ( (array) ( $scanResult['suspicious_files'] ?? array() ) as $file ) {
+				if ( ! is_array( $file ) ) {
+					continue;
+				}
+				$types = array_values( array_unique( array_column( array_filter( (array) ( $file['matches'] ?? array() ), 'is_array' ), 'type' ) ) );
+				if ( array( 'scan_aborted' ) === $types ) {
+					$aborted[ (string) ( $file['file'] ?? '' ) ] = true;
+				}
+			}
+		}
+
+		$counts = array(
+			'confirmed'   => 0,
+			'unconfirmed' => 0,
+			'unchecked'   => 0,
+		);
+		foreach ( $newEntries as $entry ) {
+			if ( $this->hasFeedConfirmed( array( $entry ) ) ) {
+				++$counts['confirmed'];
+			} elseif ( array() !== array_intersect_key( $aborted, array_flip( $this->entryIdentifiers( $entry ) ) ) ) {
+				++$counts['unchecked'];
+			} else {
+				++$counts['unconfirmed'];
+			}
+		}
+
+		return $counts;
 	}
 
 	/**

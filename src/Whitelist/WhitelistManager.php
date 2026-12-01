@@ -13,6 +13,7 @@
 
 namespace ReportedIP\Scanner\Engine\Whitelist;
 
+use ReportedIP\Scanner\Engine\Contracts\ThemeChecksumsInterface;
 use ReportedIP\Scanner\Engine\Contracts\VerdictProviderInterface;
 use ReportedIP\Scanner\Engine\Contracts\WhitelistFeedInterface;
 use ReportedIP\Scanner\Engine\Storage\GuardedArrayStore;
@@ -57,6 +58,31 @@ class WhitelistManager {
 	 * @var array Plugin checksums from WordPress.org
 	 */
 	private $plugin_checksums = array();
+
+	/**
+	 * @var array<string, array<string, mixed>> Theme checksums from the provider, by theme folder.
+	 */
+	private $theme_checksums = array();
+
+	/**
+	 * @var array<string, array<string, mixed>|null> Decoded kept checksum files by path, read once per instance.
+	 */
+	private $kept_sets = array();
+
+	/**
+	 * @var array<string, string>|null Folder of each installed theme by slug, normalized with a trailing slash, longest first.
+	 */
+	private $theme_dirs = null;
+
+	/**
+	 * @var bool Whether the theme checksums are loaded.
+	 */
+	private $theme_checksums_loaded = false;
+
+	/**
+	 * @var ThemeChecksumsInterface|null Source of theme checksums; without one themes are checked for findings only.
+	 */
+	private $theme_provider = null;
 
 	/**
 	 * @var string Path to data directory (new structure)
@@ -112,6 +138,11 @@ class WhitelistManager {
 	 * @var array<string, bool> Normalized paths that stayed unverified because the checksums of their slug were unavailable.
 	 */
 	private $unverifiable_files = array();
+
+	/**
+	 * @var string Reason of the latest checksum outage (error message or HTTP status), empty without one.
+	 */
+	private $checksum_outage_reason = '';
 
 	/**
 	 * @var WhitelistFeedInterface|null Feed whitelist source; null means no feed data.
@@ -272,6 +303,261 @@ class WhitelistManager {
 			$this->ensure_checksums_directory();
 			$this->load_plugin_checksums();
 		}
+	}
+
+	/**
+	 * How far the installed themes are covered by theme checksums, from the cache only (no request): whether a provider
+	 * is set, the number of themes and how many of them have a cached set for their version; without a provider no theme
+	 * is counted.
+	 *
+	 * @return array{provider: bool, themes: int, compared: int}
+	 */
+	public function theme_checksum_state(): array {
+		$state = array(
+			'provider' => null !== $this->theme_provider,
+			'themes'   => 0,
+			'compared' => 0,
+		);
+		if ( ! $state['provider'] ) {
+			return $state;
+		}
+		foreach ( array_keys( wp_get_themes() ) as $slug ) {
+			++$state['themes'];
+			$version = $this->theme_release( (string) $slug );
+			if ( null !== $version && file_exists( $this->package_cache_base( 'theme', (string) $slug, $version ) . '.json' ) ) {
+				++$state['compared'];
+			}
+		}
+
+		return $state;
+	}
+
+	/**
+	 * Hands in the source of theme checksums. Without one, theme files are checked for findings only and never compared.
+	 *
+	 * @param ThemeChecksumsInterface|null $provider Source, null for none.
+	 * @return void
+	 */
+	public function set_theme_checksums_provider( ?ThemeChecksumsInterface $provider ): void {
+		$this->theme_provider         = $provider;
+		$this->theme_checksums        = array();
+		$this->theme_checksums_loaded = false;
+	}
+
+	/**
+	 * Whether a source of theme checksums is set.
+	 *
+	 * @return bool
+	 */
+	public function has_theme_checksums_provider(): bool {
+		return null !== $this->theme_provider;
+	}
+
+	/**
+	 * Loads the cached theme checksums when a provider is set (idempotent). Misses are queued like plugin misses.
+	 *
+	 * @return void
+	 */
+	private function ensure_theme_checksums_loaded() {
+		if ( $this->theme_checksums_loaded || null === $this->theme_provider ) {
+			return;
+		}
+		$this->theme_checksums_loaded = true;
+		foreach ( array_keys( wp_get_themes() ) as $slug ) {
+			$version = $this->theme_release( (string) $slug );
+			if ( null === $version ) {
+				continue;
+			}
+			$set = $this->package_set( 'theme', (string) $slug, $version, $this->checksum_fetch_enabled );
+			if ( is_array( $set ) && array() !== $set ) {
+				$this->theme_checksums[ (string) $slug ] = $set;
+			}
+		}
+	}
+
+	/**
+	 * Version of an installed theme a provider can have a set for: a parent theme with its folder on disk and a version in
+	 * its style.css. A child
+	 * theme carries only the files of its owner, so it has none and is never asked for.
+	 *
+	 * @param string $slug Theme folder.
+	 * @return string|null
+	 */
+	private function theme_release( string $slug ): ?string {
+		$themes = wp_get_themes();
+		if ( ! isset( $themes[ $slug ] ) || false !== $themes[ $slug ]->parent() || '' === $this->theme_folder( $slug ) ) {
+			return null;
+		}
+
+		return $this->resolve_installed_version( 'theme', $slug );
+	}
+
+	/**
+	 * Why a theme has no checksums before any request: no provider, a child theme, no folder on disk or no version.
+	 *
+	 * @param string $slug Theme folder.
+	 * @return string Empty when the provider can be asked.
+	 */
+	private function theme_skip_reason( string $slug ): string {
+		if ( null === $this->theme_provider ) {
+			return 'no_provider';
+		}
+		$themes = wp_get_themes();
+		if ( isset( $themes[ $slug ] ) && false !== $themes[ $slug ]->parent() ) {
+			return 'child_theme';
+		}
+		if ( '' === $this->theme_folder( $slug ) ) {
+			return 'no_folder';
+		}
+
+		return null === $this->theme_release( $slug ) ? 'no_version' : '';
+	}
+
+	/**
+	 * Folders of the installed themes from their stylesheet directory, so a theme in a folder registered with
+	 * register_theme_directory() is found as well; a folder that does not exist is left out.
+	 *
+	 * @return array<string, string> Slug => normalized folder with a trailing slash, the longest first.
+	 */
+	private function theme_dirs(): array {
+		if ( null === $this->theme_dirs ) {
+			$this->theme_dirs = array();
+			foreach ( wp_get_themes() as $slug => $theme ) {
+				$dir = is_object( $theme ) && method_exists( $theme, 'get_stylesheet_directory' ) ? (string) $theme->get_stylesheet_directory() : '';
+				if ( '' !== $dir && is_dir( $dir ) ) {
+					$this->theme_dirs[ (string) $slug ] = rtrim( wp_normalize_path( $dir ), '/' ) . '/';
+				}
+			}
+			uasort( $this->theme_dirs, static fn( string $a, string $b ): int => strlen( $b ) <=> strlen( $a ) );
+		}
+
+		return $this->theme_dirs;
+	}
+
+	/**
+	 * Folder of an installed theme, empty when it is not installed or its folder is missing.
+	 *
+	 * @param string $slug Theme slug.
+	 * @return string Normalized folder with a trailing slash.
+	 */
+	private function theme_folder( string $slug ): string {
+		return $this->theme_dirs()[ $slug ] ?? '';
+	}
+
+	/**
+	 * The installed theme a file belongs to and its path inside the theme folder.
+	 *
+	 * @param string $path Normalized absolute path.
+	 * @return array{0: string, 1: string}|null Slug and inner path, null outside every theme folder.
+	 */
+	private function theme_of_path( string $path ): ?array {
+		foreach ( $this->theme_dirs() as $slug => $dir ) {
+			if ( 0 === strpos( $path, $dir ) && strlen( $path ) > strlen( $dir ) ) {
+				return array( (string) $slug, substr( $path, strlen( $dir ) ) );
+			}
+		}
+
+		return null;
+	}
+
+	/**
+	 * The checksum set of one plugin or theme release from the cache or its source: within a day after a "no set" answer
+	 * nothing is asked, an expired cache file (a week) is fetched again, and without fetching the slug is queued for the
+	 * verifying phase.
+	 *
+	 * @param string $kind    'plugin' | 'theme'.
+	 * @param string $slug    Folder name.
+	 * @param string $version Installed version.
+	 * @param bool   $fetch   Whether a cache miss may be fetched now.
+	 * @return array<string, mixed>|false
+	 */
+	private function package_set( string $kind, string $slug, string $version, bool $fetch ) {
+		$cache_base = $this->package_cache_base( $kind, $slug, $version );
+		$cache_file = $cache_base . '.json';
+		$fail_file  = $cache_base . '.fail';
+
+		if ( file_exists( $fail_file ) ) {
+			if ( time() - filemtime( $fail_file ) < DAY_IN_SECONDS ) {
+				return false;
+			}
+			@unlink( $fail_file );
+		}
+
+		$checksums = false;
+		if ( file_exists( $cache_file ) ) {
+			if ( time() - filemtime( $cache_file ) < WEEK_IN_SECONDS ) {
+				$checksums = json_decode( (string) @file_get_contents( $cache_file ), true );
+			}
+			/** Expired, or cut off while it was written: gone, so the slug is fetched again instead of staying unverified. */
+			if ( ! is_array( $checksums ) ) {
+				@unlink( $cache_file );
+			}
+		}
+
+		if ( is_array( $checksums ) ) {
+			return $checksums;
+		}
+		if ( ! $fetch ) {
+			/** No HTTP in the scan hot path: queue the slug for the verifying phase. */
+			$this->pending_checksum_slugs[ $kind . ':' . $slug ] = true;
+			return false;
+		}
+
+		return 'theme' === $kind
+			? $this->download_theme_checksums( $slug, $version, $cache_file, $fail_file )
+			: $this->download_plugin_checksums( $slug, $version, $cache_file, $fail_file );
+	}
+
+	/**
+	 * Asks the provider for the checksums of a theme release and caches them in the format of a plugin set. "none" writes
+	 * the day marker; an outage or a failing provider leaves the files unverified and caches nothing.
+	 *
+	 * @param string $slug       Theme folder.
+	 * @param string $version    Theme version.
+	 * @param string $cache_file Path of the cache file.
+	 * @param string $fail_file  Path of the day marker.
+	 * @return array<string, mixed>|false
+	 */
+	private function download_theme_checksums( string $slug, string $version, string $cache_file, string $fail_file ) {
+		if ( null === $this->theme_provider ) {
+			return false;
+		}
+		try {
+			$answer = $this->theme_provider->themeChecksums( $slug, $version );
+		} catch ( \Throwable $error ) {
+			$answer = array(
+				'status' => ThemeChecksumsInterface::STATUS_UNAVAILABLE,
+				'reason' => $error->getMessage(),
+			);
+		}
+		$status = (string) ( $answer['status'] ?? '' );
+		$files  = array();
+		foreach ( (array) ( $answer['files'] ?? array() ) as $path => $entry ) {
+			$path = (string) $path;
+			if ( '' !== $path && '/' !== $path[0] && false === strpos( $path, chr( 92 ) ) && ! in_array( '..', explode( '/', $path ), true ) && array() !== self::expected_md5( $entry ) ) {
+				$files[ $path ] = $entry;
+			}
+		}
+
+		if ( ThemeChecksumsInterface::STATUS_OK === $status && array() !== $files ) {
+			if ( is_dir( dirname( $cache_file ) ) || wp_mkdir_p( dirname( $cache_file ) ) ) {
+				self::write_atomically( $cache_file, (string) wp_json_encode( $files ) );
+			}
+			\ReportedIP\Scanner\Engine\Runtime::host()->log( "Malware Scanner: Cached theme checksums for {$slug} v{$version} (" . count( $files ) . ' files)' );
+			return $files;
+		}
+		if ( ThemeChecksumsInterface::STATUS_NONE === $status ) {
+			if ( is_dir( dirname( $fail_file ) ) || wp_mkdir_p( dirname( $fail_file ) ) ) {
+				@file_put_contents( $fail_file, time() );
+			}
+			\ReportedIP\Scanner\Engine\Runtime::host()->log( "Malware Scanner: No theme checksums for {$slug} v{$version}: " . (string) ( $answer['reason'] ?? '' ) );
+			return false;
+		}
+
+		$this->checksum_outages[ 'theme:' . $slug ] = true;
+		$this->checksum_outage_reason               = '' !== (string) ( $answer['reason'] ?? '' ) ? (string) $answer['reason'] : 'theme checksums unavailable';
+
+		return false;
 	}
 
 	/**
@@ -476,7 +762,19 @@ class WhitelistManager {
 	private function core_checksums_key(): string {
 		global $wp_version;
 
-		return \ReportedIP\Scanner\Engine\Runtime::host()->optionName( 'core_checksums' ) . '_' . preg_replace( '/[^A-Za-z0-9_.-]/', '_', $wp_version . '_' . get_locale() );
+		return \ReportedIP\Scanner\Engine\Runtime::host()->optionName( 'core_checksums' ) . '_' . preg_replace( '/[^A-Za-z0-9_.-]/', '_', $wp_version . '_' . self::package_locale() );
+	}
+
+	/**
+	 * Locale of the installed core package, as wp-includes/version.php names it: a site installed in English and switched
+	 * to German still runs the English files, and a de_DE package switched to de_DE_formal the de_DE files.
+	 *
+	 * @return string
+	 */
+	private static function package_locale(): string {
+		global $wp_local_package;
+
+		return is_string( $wp_local_package ) && '' !== $wp_local_package ? $wp_local_package : 'en_US';
 	}
 
 	/**
@@ -484,7 +782,7 @@ class WhitelistManager {
 	 */
 	private function load_core_checksums() {
 		global $wp_version;
-		$locale = get_locale();
+		$locale = self::package_locale();
 
 		/** One transient per release: after a core update the set of the old release is never read. */
 		$transient_key = $this->core_checksums_key();
@@ -501,33 +799,58 @@ class WhitelistManager {
 				return;
 			}
 
-			$url      = 'https://api.wordpress.org/core/checksums/1.0/?version=' . $wp_version . '&locale=' . $locale;
-			$response = wp_remote_get( $url, array( 'timeout' => 10 ) );
-
-			if ( is_wp_error( $response ) || wp_remote_retrieve_response_code( $response ) !== 200 ) {
-				if ( $locale !== 'en_US' ) {
-					$url      = 'https://api.wordpress.org/core/checksums/1.0/?version=' . $wp_version . '&locale=en_US';
-					$response = wp_remote_get( $url, array( 'timeout' => 10 ) );
+			/** A locale without a set answers 200 with "checksums": false, so the en_US set is asked for then too. */
+			$code     = 0;
+			$response = null;
+			foreach ( array_unique( array( $locale, 'en_US' ) ) as $try ) {
+				$response = wp_remote_get( 'https://api.wordpress.org/core/checksums/1.0/?version=' . rawurlencode( (string) $wp_version ) . '&locale=' . rawurlencode( $try ), array( 'timeout' => 10 ) );
+				$code     = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+				if ( 200 === $code ) {
+					$data = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+					if ( isset( $data['checksums'] ) && is_array( $data['checksums'] ) ) {
+						$checksums = $data['checksums'];
+						set_transient( $transient_key, $checksums, DAY_IN_SECONDS );
+						break;
+					}
 				}
 			}
 
-			if ( is_wp_error( $response ) || wp_remote_retrieve_response_code( $response ) !== 200 ) {
+			/** 200 without a set: wordpress.org knows no checksums for this release, which is no outage. */
+			if ( false === $checksums && 200 !== $code && ! self::refused_for_good( $code, (string) $wp_version ) ) {
 				$this->checksum_outages['core'] = true;
-			}
-
-			if ( ! is_wp_error( $response ) && wp_remote_retrieve_response_code( $response ) === 200 ) {
-				$body = wp_remote_retrieve_body( $response );
-				$data = json_decode( $body, true );
-
-				if ( isset( $data['checksums'] ) && is_array( $data['checksums'] ) ) {
-					$checksums = $data['checksums'];
-					set_transient( $transient_key, $checksums, DAY_IN_SECONDS );
-				}
+				$this->note_outage( $response );
 			}
 		}
 
 		if ( is_array( $checksums ) ) {
 			$this->core_checksums = $checksums;
+			$this->keep_core_set( (string) $wp_version, $locale, $checksums );
+		}
+	}
+
+	/**
+	 * Keeps a copy of a core set as a file, so is_known_package_path() still knows the core paths when wordpress.org is
+	 * down after a core update or the transient expired. Written once per release and locale; a new file leaves only
+	 * itself and the set used before it (the newest other file), so the folder does not grow with every update.
+	 *
+	 * @param string               $version   Core release.
+	 * @param string               $locale    Package locale.
+	 * @param array<string, mixed> $checksums Core set.
+	 * @return void
+	 */
+	private function keep_core_set( string $version, string $locale, array $checksums ): void {
+		$dir  = $this->checksums_dir . 'core/';
+		$file = $dir . rawurlencode( $version ) . '-' . rawurlencode( $locale ) . '.json';
+		if ( file_exists( $file ) || ( ! is_dir( $dir ) && ! wp_mkdir_p( $dir ) ) ) {
+			return;
+		}
+		if ( ! self::write_atomically( $file, (string) wp_json_encode( $checksums ) ) ) {
+			return;
+		}
+		$others = array_values( array_diff( array_map( 'strval', (array) glob( $dir . '*.json' ) ), array( $file ) ) );
+		usort( $others, static fn( string $a, string $b ): int => (int) @filemtime( $b ) <=> (int) @filemtime( $a ) );
+		foreach ( array_slice( $others, 1 ) as $old ) {
+			@unlink( $old );
 		}
 	}
 
@@ -547,38 +870,7 @@ class WhitelistManager {
 				continue;
 			}
 
-			$version    = $data['Version'];
-			$cache_file = $this->checksums_dir . 'plugins/' . $slug . '-' . $version . '.json';
-			$fail_file  = $this->checksums_dir . 'plugins/' . $slug . '-' . $version . '.fail';
-
-			if ( file_exists( $fail_file ) ) {
-				$fail_age = time() - filemtime( $fail_file );
-				if ( $fail_age < DAY_IN_SECONDS ) {
-					continue;
-				}
-				@unlink( $fail_file );
-			}
-
-			$checksums = false;
-			if ( file_exists( $cache_file ) ) {
-				if ( time() - filemtime( $cache_file ) < WEEK_IN_SECONDS ) {
-					$checksums = json_decode( (string) @file_get_contents( $cache_file ), true );
-				}
-				/** Expired, or cut off while it was written: gone, so the slug is fetched again instead of staying unverified. */
-				if ( ! is_array( $checksums ) ) {
-					@unlink( $cache_file );
-				}
-			}
-
-			if ( ! is_array( $checksums ) ) {
-				if ( ! $this->checksum_fetch_enabled ) {
-					/** No HTTP in the scan hot path: queue the slug for the verifying phase. */
-					$this->pending_checksum_slugs[ 'plugin:' . $slug ] = true;
-					continue;
-				}
-
-				$checksums = $this->download_plugin_checksums( $slug, $version, $cache_file, $fail_file );
-			}
+			$checksums = $this->package_set( 'plugin', (string) $slug, (string) $data['Version'], $this->checksum_fetch_enabled );
 
 			if ( is_array( $checksums ) && ! empty( $checksums ) ) {
 				$this->plugin_checksums[ $slug ] = $checksums;
@@ -586,6 +878,138 @@ class WhitelistManager {
 		}
 
 		\ReportedIP\Scanner\Engine\Runtime::host()->log( 'Malware Scanner: Loaded checksums for ' . count( $this->plugin_checksums ) . ' plugins' );
+	}
+
+	/**
+	 * Cache file of the checksums of one plugin or theme release, without its extension. Slug and version are encoded, so a folder
+	 * name with spaces or a version header such as 1.0/../x stays one file name inside the cache folder.
+	 *
+	 * @param string $kind    'plugin' | 'theme'.
+	 * @param string $slug    Folder name.
+	 * @param string $version Version.
+	 * @return string
+	 */
+	private function package_cache_base( string $kind, string $slug, string $version ): string {
+		$name = rawurlencode( $slug ) . '-' . rawurlencode( $version );
+
+		/** File systems end at 255 bytes per name; a longer one becomes its hash. */
+		return $this->checksums_dir . ( 'theme' === $kind ? 'themes/' : 'plugins/' ) . ( strlen( $name ) > 200 ? md5( $name ) : $name );
+	}
+
+	/**
+	 * Whether wordpress.org answered that it has no checksums, as opposed to an outage. 404 is such an answer. A 403 counts
+	 * only when a name holds characters wordpress.org cannot route (outside A-Z, a-z, 0-9, dot, underscore, hyphen); for a
+	 * plain name it is a block on the way (firewall, rate limit), so the files stay unverified instead of being cleared for
+	 * a day.
+	 *
+	 * @param int    $code     HTTP status, 0 for a transport error.
+	 * @param string ...$names Slug and version of the request.
+	 * @return bool
+	 */
+	private static function refused_for_good( int $code, string ...$names ): bool {
+		return 404 === $code || ( 403 === $code && 1 === preg_match( '/[^A-Za-z0-9._-]/', implode( '', $names ) ) );
+	}
+
+	/**
+	 * Keeps the reason of the latest checksum outage, for the scan result and the admin pages.
+	 *
+	 * @param mixed $response Response of wp_remote_get().
+	 * @return void
+	 */
+	private function note_outage( $response ): void {
+		$this->checksum_outage_reason = is_wp_error( $response ) ? $response->get_error_message() : 'HTTP ' . (int) wp_remote_retrieve_response_code( $response );
+	}
+
+	/**
+	 * Whether wordpress.org could vouch for a file: a core path under wp-admin or wp-includes that the loaded core set or a
+	 * kept core set of any release or locale lists, or a plugin path listed in the loaded set of its plugin or in a cached
+	 * set of another version of exactly that plugin, the same for a theme while a theme provider is set. Without any core
+	 * set no core path counts. A foreign file in a package folder, uploads, root and mu-plugins return false.
+	 *
+	 * @param string $file_path Absolute path of the file.
+	 * @return bool
+	 */
+	public function is_known_package_path( string $file_path ): bool {
+		$path        = wp_normalize_path( $file_path );
+		$plugins_dir = wp_normalize_path( WP_PLUGIN_DIR ) . '/';
+
+		if ( 0 === strpos( $path, $plugins_dir ) ) {
+			$parts = explode( '/', substr( $path, strlen( $plugins_dir ) ), 2 );
+			if ( 2 !== count( $parts ) ) {
+				return false;
+			}
+			list( $slug, $inner ) = $parts;
+			if ( isset( $this->plugin_checksums[ $slug ] ) ) {
+				return isset( $this->plugin_checksums[ $slug ][ $inner ] );
+			}
+			$prefix = rawurlencode( $slug ) . '-';
+
+			return $this->kept_sets_list( $this->checksums_dir . 'plugins/' . $prefix . '*.json', $inner, $prefix );
+		}
+
+		$theme = null === $this->theme_provider ? null : $this->theme_of_path( $path );
+		if ( null !== $theme ) {
+			list( $slug, $inner ) = $theme;
+			if ( isset( $this->theme_checksums[ $slug ] ) ) {
+				return isset( $this->theme_checksums[ $slug ][ $inner ] );
+			}
+			$prefix = rawurlencode( $slug ) . '-';
+
+			return $this->kept_sets_list( $this->checksums_dir . 'themes/' . $prefix . '*.json', $inner, $prefix );
+		}
+
+		$abspath = wp_normalize_path( ABSPATH );
+		if ( 0 !== strpos( $path, $abspath ) ) {
+			return false;
+		}
+		$relative = substr( $path, strlen( $abspath ) );
+		if ( 1 !== preg_match( '#^wp-(admin|includes)/#', $relative ) ) {
+			return false;
+		}
+
+		if ( ! empty( $this->core_checksums ) ) {
+			return isset( $this->core_checksums[ $relative ] );
+		}
+
+		return $this->kept_sets_list( $this->checksums_dir . 'core/*.json', $relative );
+	}
+
+	/**
+	 * Whether one of the cached checksum files matching a pattern lists a path. With a prefix only files named
+	 * prefix + version + .json count, so the sets of contact-form-7 never answer for a plugin named contact or contact-form.
+	 *
+	 * @param string $pattern Glob pattern of the cache files.
+	 * @param string $inner   Path inside the package.
+	 * @param string $prefix  Encoded slug plus hyphen, empty for core.
+	 * @return bool
+	 */
+	private function kept_sets_list( string $pattern, string $inner, string $prefix = '' ): bool {
+		foreach ( (array) glob( $pattern ) as $cache ) {
+			$name = basename( (string) $cache, '.json' );
+			if ( '' !== $prefix && 1 !== preg_match( '/^\d+(?:\.[0-9A-Za-z]+)*(?:-[A-Za-z][0-9A-Za-z.]*)?$/', substr( $name, strlen( $prefix ) ) ) ) {
+				continue;
+			}
+			$cache = (string) $cache;
+			if ( ! array_key_exists( $cache, $this->kept_sets ) ) {
+				$set                       = json_decode( (string) @file_get_contents( $cache ), true );
+				$this->kept_sets[ $cache ] = is_array( $set ) ? $set : null;
+			}
+			$set = $this->kept_sets[ $cache ];
+			if ( is_array( $set ) && isset( $set[ $inner ] ) ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Reason of the latest checksum outage of this instance, empty without one.
+	 *
+	 * @return string
+	 */
+	public function get_checksum_outage_reason(): string {
+		return $this->checksum_outage_reason;
 	}
 
 	/**
@@ -598,11 +1022,12 @@ class WhitelistManager {
 	 * @return array<string, mixed>|false Checksums or false.
 	 */
 	private function download_plugin_checksums( $slug, $version, $cache_file, $fail_file ) {
-		$url      = "https://downloads.wordpress.org/plugin-checksums/{$slug}/{$version}.json";
+		$url      = 'https://downloads.wordpress.org/plugin-checksums/' . rawurlencode( (string) $slug ) . '/' . rawurlencode( (string) $version ) . '.json';
 		$response = wp_remote_get( $url, array( 'timeout' => 10 ) );
 
 		if ( is_wp_error( $response ) ) {
 			$this->checksum_outages[ 'plugin:' . $slug ] = true;
+			$this->note_outage( $response );
 			\ReportedIP\Scanner\Engine\Runtime::host()->log( "Malware Scanner: Failed to fetch checksums for {$slug} v{$version}: " . $response->get_error_message() );
 			return false;
 		}
@@ -625,11 +1050,12 @@ class WhitelistManager {
 
 				return $checksums;
 			}
-		} elseif ( $code === 404 ) {
+		} elseif ( self::refused_for_good( (int) $code, (string) $slug, (string) $version ) ) {
 			@file_put_contents( $fail_file, time() );
-			\ReportedIP\Scanner\Engine\Runtime::host()->log( "Malware Scanner: Checksums not available for {$slug} v{$version} - HTTP 404" );
+			\ReportedIP\Scanner\Engine\Runtime::host()->log( "Malware Scanner: Checksums not available for {$slug} v{$version} - HTTP {$code}" );
 		} else {
 			$this->checksum_outages[ 'plugin:' . $slug ] = true;
+			$this->note_outage( $response );
 		}
 
 		return false;
@@ -661,8 +1087,8 @@ class WhitelistManager {
 	 * Fetches the checksums of exactly one slug over HTTP (verifying phase).
 	 *
 	 * Uses the same download and cache path as the loaders and removes the slug from the pending list regardless of the
-	 * result (no endless retry). wordpress.org publishes no theme checksums (downloads.wordpress.org/theme-checksums/ answers
-	 * 404 for every theme), so a theme is never requested and returns false.
+	 * result (no endless retry). wordpress.org publishes no theme checksums, so a theme is asked of the provider the host
+	 * set; without one, and for a child theme, nothing is requested and the result is false.
 	 *
 	 * @param string $kind 'plugin' | 'theme' | 'core'
 	 * @param string $slug Slug (irrelevant for 'core').
@@ -681,7 +1107,7 @@ class WhitelistManager {
 
 		$pending_key = $kind . ':' . $slug;
 		unset( $this->pending_checksum_slugs[ $pending_key ] );
-		if ( 'plugin' !== $kind ) {
+		if ( 'plugin' !== $kind && ( 'theme' !== $kind || '' !== $this->theme_skip_reason( (string) $slug ) ) ) {
 			return false;
 		}
 
@@ -692,29 +1118,15 @@ class WhitelistManager {
 
 		$this->ensure_checksums_directory();
 
-		$cache_file = $this->checksums_dir . 'plugins/' . $slug . '-' . $version . '.json';
-		$fail_file  = $this->checksums_dir . 'plugins/' . $slug . '-' . $version . '.fail';
-
-		/** Known 404 within the grace period: no new HTTP attempt. */
-		if ( file_exists( $fail_file ) && ( time() - filemtime( $fail_file ) ) < DAY_IN_SECONDS ) {
-			return false;
-		}
-
-		/** The cache may exist by now (for example through a parallel request). */
-		$checksums = false;
-		if ( file_exists( $cache_file ) ) {
-			$json_content = @file_get_contents( $cache_file );
-			if ( $json_content !== false ) {
-				$checksums = json_decode( $json_content, true );
-			}
-		}
-
-		if ( ! is_array( $checksums ) ) {
-			$checksums = $this->download_plugin_checksums( $slug, $version, $cache_file, $fail_file );
-		}
+		/** A known "no set" within a day asks nothing; a cache written meanwhile (a parallel request) is used. */
+		$checksums = $this->package_set( $kind, (string) $slug, (string) $version, true );
 
 		if ( is_array( $checksums ) && ! empty( $checksums ) ) {
-			$this->plugin_checksums[ $slug ] = $checksums;
+			if ( 'theme' === $kind ) {
+				$this->theme_checksums[ $slug ] = $checksums;
+			} else {
+				$this->plugin_checksums[ $slug ] = $checksums;
+			}
 			return true;
 		}
 
@@ -909,13 +1321,13 @@ class WhitelistManager {
 	 * Replaces the former ReflectionClass access of the scanner engine to the private checksum arrays. Semantics are
 	 * identical to the legacy verify_file_hash() for plugins and core: the order is plugin, core; as soon as a checksum entry
 	 * exists for the path, its hash comparison is the result (source = 'wp_plugin' | 'wp_core'); without an entry the check
-	 * falls through to the next source. Without a hit: verified = false, source = 'none'. Themes have no checksum source of
-	 * their own (wordpress.org publishes none): a theme file falls through to the core checksums, which hold the bundled
-	 * themes, and an outage of core does not count it as unverifiable.
+	 * falls through to the next source. Without a hit: verified = false, source = 'none'. A theme file is compared with the
+	 * set of the theme provider when the host set one (source 'wp_theme'), then falls through to the core checksums, which
+	 * hold the bundled themes; an outage of core does not count it as unverifiable, one of its theme set does.
 	 *
 	 * @param string $file_path Absolute path of the file.
 	 * @param string $file_hash MD5 hash of the file.
-	 * @return array{verified: bool, source: string} Source: 'wp_plugin', 'wp_core' or 'none'.
+	 * @return array{verified: bool, source: string} Source: 'wp_plugin', 'wp_theme', 'wp_core' or 'none'.
 	 */
 	public function get_hash_verification( $file_path, $file_hash ) {
 		$file_path_normalized = wp_normalize_path( $file_path );
@@ -945,7 +1357,17 @@ class WhitelistManager {
 			}
 		}
 
-		if ( strpos( $file_path_normalized, wp_normalize_path( get_theme_root() ) ) === 0 ) {
+		$theme = null === $this->theme_provider ? null : $this->theme_of_path( $file_path_normalized );
+		if ( null !== $theme ) {
+			$slug_key = 'theme:' . $theme[0];
+			$this->ensure_theme_checksums_loaded();
+			if ( isset( $this->theme_checksums[ $theme[0] ][ $theme[1] ] ) ) {
+				return array(
+					'verified' => self::checksum_matches( $this->theme_checksums[ $theme[0] ][ $theme[1] ], $file_hash ),
+					'source'   => 'wp_theme',
+				);
+			}
+		} elseif ( strpos( $file_path_normalized, wp_normalize_path( get_theme_root() ) . '/' ) === 0 ) {
 			$slug_key = 'theme';
 		}
 
@@ -974,25 +1396,31 @@ class WhitelistManager {
 	}
 
 	/**
-	 * Compares the files of WordPress core or one plugin with the checksums of wordpress.org. A theme always returns
-	 * no_checksums, because wordpress.org has no theme checksum endpoint.
+	 * Compares the files of WordPress core, one plugin or one theme with the checksums of wordpress.org. wordpress.org has
+	 * no theme checksum endpoint, so a theme is compared only with the set of the theme provider the host set; without one
+	 * it returns no_checksums with the reason no_provider, a child theme with child_theme.
 	 *
 	 * Fetches the checksums when the cache has none, like the verifying phase of a scan. A file that is missing is not
 	 * counted: bundled files such as hello.php or translations are removed on purpose, and the scanner looks for changed
 	 * and added code, not for deleted files. The wp-content folder of the core checksums is skipped: plugins have their own
-	 * checksum sets, and the default themes it holds are checked with the core set during a scan.
+	 * checksum sets, and the default themes it holds are checked with the core set during a scan. For core, a PHP file in
+	 * wp-admin or wp-includes that the release does not ship counts as added, the place a dropped backdoor hides; other
+	 * files there (a log or .htaccess the host writes) are no code and stay out. For a theme every code file the set does
+	 * not list counts as added.
 	 *
 	 * @param string $kind 'core' | 'plugin' | 'theme'
 	 * @param string $slug Slug of the plugin or theme, ignored for core.
-	 * @return array{status: string, version: string, modified: array<int, string>} Status is 'verified', 'modified',
-	 *         'no_checksums' (wordpress.org has none for this version) or 'unreachable' (it did not answer). Modified lists
-	 *         the changed files relative to the package.
+	 * @return array{status: string, version: string, modified: array<int, string>, added: array<int, string>, reason: string}
+	 *         Status is 'verified', 'modified' (changed or added files), 'no_checksums' (no set for this version) or
+	 *         'unreachable' (the source did not answer). Modified and added list files relative to the package. Reason is
+	 *         set for a theme without a set: no_provider, child_theme, no_folder, no_version or not_listed.
 	 */
 	public function verify_package( string $kind, string $slug = '' ): array {
 		global $wp_version;
 
 		$key     = 'core' === $kind ? 'core' : $kind . ':' . $slug;
 		$version = 'core' === $kind ? (string) $wp_version : (string) $this->resolve_installed_version( $kind, $slug );
+		$reason  = 'theme' === $kind ? $this->theme_skip_reason( $slug ) : '';
 
 		unset( $this->checksum_outages[ $key ] );
 		$this->fetch_checksums_for_slug( $kind, $slug );
@@ -1004,15 +1432,18 @@ class WhitelistManager {
 			$checksums = $this->plugin_checksums[ $slug ] ?? array();
 			$base      = WP_PLUGIN_DIR . '/' . $slug . '/';
 		} else {
-			$checksums = array();
-			$base      = '';
+			$checksums = $this->theme_checksums[ $slug ] ?? array();
+			$base      = $this->theme_folder( $slug );
 		}
 
 		if ( empty( $checksums ) ) {
+			$unreachable = isset( $this->checksum_outages[ $key ] );
 			return array(
-				'status'   => isset( $this->checksum_outages[ $key ] ) ? 'unreachable' : 'no_checksums',
+				'status'   => $unreachable ? 'unreachable' : 'no_checksums',
 				'version'  => $version,
 				'modified' => array(),
+				'added'    => array(),
+				'reason'   => '' !== $reason || $unreachable || 'theme' !== $kind ? $reason : 'not_listed',
 			);
 		}
 
@@ -1031,11 +1462,78 @@ class WhitelistManager {
 			}
 		}
 
+		if ( 'core' === $kind ) {
+			$added = $this->added_core_files( $checksums );
+		} elseif ( 'theme' === $kind ) {
+			$added = $this->added_code_files( $base, $checksums );
+		} else {
+			$added = array();
+		}
+
 		return array(
-			'status'   => array() === $modified ? 'verified' : 'modified',
+			'status'   => array() === $modified && array() === $added ? 'verified' : 'modified',
 			'version'  => $version,
 			'modified' => $modified,
+			'added'    => $added,
+			'reason'   => '',
 		);
+	}
+
+	/**
+	 * Code files in a package folder that its checksum set does not list, the place a dropped backdoor hides.
+	 *
+	 * @param string               $base      Package folder with a trailing slash.
+	 * @param array<string, mixed> $checksums Checksums keyed by path relative to the folder.
+	 * @return array<int, string> Paths relative to the folder, sorted.
+	 */
+	private function added_code_files( string $base, array $checksums ): array {
+		$added = array();
+		if ( ! is_dir( $base ) ) {
+			return $added;
+		}
+		$root  = wp_normalize_path( $base );
+		$files = new \RecursiveIteratorIterator( new \RecursiveDirectoryIterator( $base, \FilesystemIterator::SKIP_DOTS ), \RecursiveIteratorIterator::LEAVES_ONLY, \RecursiveIteratorIterator::CATCH_GET_CHILD );
+		foreach ( $files as $file ) {
+			$path = substr( wp_normalize_path( (string) $file->getPathname() ), strlen( $root ) );
+			if ( $file->isFile() && 1 === preg_match( '/\.(php\d?|phtml|phar)$/i', $path ) && ! isset( $checksums[ $path ] ) ) {
+				$added[] = $path;
+			}
+		}
+		sort( $added );
+
+		return $added;
+	}
+
+	/**
+	 * PHP files in wp-admin and wp-includes that the core checksums do not list.
+	 *
+	 * @param array<string, mixed> $checksums Core checksums keyed by path relative to ABSPATH.
+	 * @return array<int, string> Paths relative to ABSPATH, sorted.
+	 */
+	private function added_core_files( array $checksums ): array {
+		$added    = array();
+		$abspath  = wp_normalize_path( ABSPATH );
+		$lang_dir = defined( 'WP_LANG_DIR' ) ? rtrim( wp_normalize_path( (string) WP_LANG_DIR ), '/' ) . '/' : '';
+		foreach ( array( 'wp-admin', 'wp-includes' ) as $dir ) {
+			if ( ! is_dir( ABSPATH . $dir ) ) {
+				continue;
+			}
+			$files = new \RecursiveIteratorIterator( new \RecursiveDirectoryIterator( ABSPATH . $dir, \FilesystemIterator::SKIP_DOTS ), \RecursiveIteratorIterator::LEAVES_ONLY, \RecursiveIteratorIterator::CATCH_GET_CHILD );
+			foreach ( $files as $file ) {
+				$full = wp_normalize_path( (string) $file->getPathname() );
+				$path = substr( $full, strlen( $abspath ) );
+				/** Language packs (.l10n.php) are updated apart from the release in wp-includes/languages or WP_LANG_DIR; other PHP there counts. */
+				if ( '.l10n.php' === substr( $path, -9 ) && ( 0 === strpos( $path, 'wp-includes/languages/' ) || ( '' !== $lang_dir && 0 === strpos( $full, $lang_dir ) ) ) ) {
+					continue;
+				}
+				if ( $file->isFile() && 1 === preg_match( '/\.(php\d?|phtml|phar)$/i', $path ) && ! isset( $checksums[ $path ] ) ) {
+					$added[] = $path;
+				}
+			}
+		}
+		sort( $added );
+
+		return $added;
 	}
 
 	/**
@@ -1059,7 +1557,7 @@ class WhitelistManager {
 	}
 
 	/**
-	 * Checks whether a non-empty wp.org checksum set exists for the plugin slug of a file path; a theme has none.
+	 * Checks whether a non-empty checksum set exists for the plugin or theme of a file path; a theme only with a provider.
 	 *
 	 * Cache only: HTTP fetching is disabled for the duration of the check, so only checksums that are already loaded or sit
 	 * in the file system cache count. Files outside plugin and theme directories return false.
@@ -1085,6 +1583,13 @@ class WhitelistManager {
 				$this->ensure_plugin_checksums_loaded();
 
 				return ! empty( $this->plugin_checksums[ $path_parts[0] ] );
+			}
+
+			$theme = null === $this->theme_provider ? null : $this->theme_of_path( $file_path_normalized );
+			if ( null !== $theme ) {
+				$this->ensure_theme_checksums_loaded();
+
+				return ! empty( $this->theme_checksums[ $theme[0] ] );
 			}
 
 			return false;
@@ -1114,19 +1619,20 @@ class WhitelistManager {
 	}
 
 	/**
-	 * Removes the theme checksum cache files that versions before engine 1.0.0 wrote; wordpress.org publishes no theme
-	 * checksums, so nothing is loaded again.
+	 * Removes the cached theme checksum sets and day markers. A host calls it when the right to its theme provider ends.
 	 */
 	public function clear_theme_checksums_cache() {
 		$themes_dir = $this->checksums_dir . 'themes/';
 		if ( file_exists( $themes_dir ) ) {
 			$files = glob( $themes_dir . '*' );
-			foreach ( $files as $file ) {
-				if ( is_file( $file ) ) {
-					@unlink( $file );
+			foreach ( (array) $files as $file ) {
+				if ( is_file( (string) $file ) ) {
+					@unlink( (string) $file );
 				}
 			}
 		}
+		$this->theme_checksums        = array();
+		$this->theme_checksums_loaded = false;
 	}
 
 	/**

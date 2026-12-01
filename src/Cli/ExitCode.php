@@ -34,4 +34,9 @@ final class ExitCode {
 	 * The command did not start or finish its work; the output names the reason.
 	 */
 	public const NOT_STARTED = 2;
+
+	/**
+	 * Nothing modified, but at least one package could not be checked because wordpress.org did not answer.
+	 */
+	public const UNREACHABLE = 3;
 }

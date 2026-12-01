@@ -24,11 +24,11 @@ use ReportedIP\Scanner\Engine\Signatures\SignatureLinter;
 final class ShippedSignaturesTest extends TestCase {
 
 	/**
-	 * Number of signatures the package ships (state 6.5.84).
+	 * Number of signatures the package ships (state engine 1.0.6: 68 from 6.5.84 and A9c, 8 from the incident of 2026-11).
 	 *
 	 * Raise this value deliberately in the same commit that adds a signature, never to make a failing run pass.
 	 */
-	private const EXPECTED_SIGNATURE_COUNT = 68;
+	private const EXPECTED_SIGNATURE_COUNT = 76;
 
 	/**
 	 * Name prefix of every fixture directory this test creates inside the system temp directory.
