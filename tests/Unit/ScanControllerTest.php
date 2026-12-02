@@ -1355,6 +1355,7 @@ final class ScanControllerTest extends TestCase {
 		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
 		Functions\when( 'wp_generate_password' )->justReturn( 'abcd1234' );
 		Functions\when( 'is_multisite' )->justReturn( true );
+		Functions\when( 'get_current_blog_id' )->justReturn( 2 );
 		Functions\when( 'is_main_site' )->justReturn( false );
 		Runtime::setHost( new FakeHost( array( 'scan_uploads' => false ) ) );
 		$dropped = array();
@@ -1426,5 +1427,96 @@ final class ScanControllerTest extends TestCase {
 		self::assertTrue( $dbScanner->persisted['timeout'] );
 		self::assertSame( 1, $dbScanner->persisted['total_findings'] );
 		self::assertNull( $scanState->loadState( ScanState::KIND_DB ) );
+	}
+	/**
+	 * Multisite: the scan of one site is not resumed or run by another site. A sub site whose cron fires plans no chunk of
+	 * the main site's scans and runs none of them, and its own database scan has a state of its own beside the main
+	 * site's one.
+	 *
+	 * @return void
+	 */
+	public function test_a_sub_site_leaves_the_scans_of_other_sites_alone(): void {
+		$planned = array();
+		Functions\when( 'wp_schedule_single_event' )->alias(
+			static function ( int $time, string $hook, array $args ) use ( &$planned ): bool {
+				$planned[] = array( $hook, $args );
+				return true;
+			}
+		);
+		Functions\when( 'wp_generate_password' )->justReturn( 'abcd1234' );
+		Functions\when( 'is_multisite' )->justReturn( true );
+		$blog = 1;
+		Functions\when( 'get_current_blog_id' )->alias(
+			static function () use ( &$blog ): int {
+				return $blog;
+			}
+		);
+		Functions\when( 'is_main_site' )->alias(
+			static function () use ( &$blog ): bool {
+				return 1 === $blog;
+			}
+		);
+
+		$scanState = $this->scanState();
+		$files     = $this->createScanFiles( 1 );
+		$file      = $scanState->createFileState( 'scan_main', 'cron', array() );
+		$file['phase'] = 'scanning';
+		$scanState->saveState( ScanState::KIND_FILE, $file );
+		$scanState->saveQueue( $files );
+		$scanState->saveState( ScanState::KIND_DB, $scanState->createDbState( 'db_scan_main', 'cron', array() ) );
+
+		$blog       = 3;
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState );
+
+		self::assertSame( array(), ScanController::resumeLostChunks( $scanState ), 'no chunk of the main site planned on the sub site' );
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_main' );
+		$controller->runChunk( ScanState::KIND_DB, 'db_scan_main' );
+		self::assertSame( array(), $engine->scanned, 'the sub site runs no chunk of the main site' );
+		self::assertSame( array(), $planned );
+
+		self::assertIsArray( $controller->start( ScanState::KIND_DB, 'cron' ), 'the sub site scans its own tables' );
+
+		$blog = 1;
+		$main = $scanState->loadState( ScanState::KIND_DB );
+		self::assertIsArray( $main );
+		self::assertSame( 'db_scan_main', $main['scan_id'], 'the database scan of the main site keeps its state' );
+		self::assertSame( 0, $scanState->loadState( ScanState::KIND_FILE )['cursor'] );
+	}
+
+	/**
+	 * A state written before 1.0.10 carries no site. On a network it may belong to any site, so no site resumes or runs
+	 * it (it ends as stale); outside a network it stays the site's own.
+	 *
+	 * @return void
+	 */
+	public function test_a_state_without_site_is_run_only_outside_a_network(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+		Functions\when( 'wp_generate_password' )->justReturn( 'abcd1234' );
+		$network = true;
+		Functions\when( 'is_multisite' )->alias(
+			static function () use ( &$network ): bool {
+				return $network;
+			}
+		);
+		Functions\when( 'get_current_blog_id' )->justReturn( 1 );
+		Functions\when( 'is_main_site' )->justReturn( true );
+
+		$scanState = $this->scanState();
+		$file      = $scanState->createFileState( 'scan_old', 'cron', array() );
+		unset( $file['blog_id'] );
+		$file['phase'] = 'scanning';
+		$scanState->saveState( ScanState::KIND_FILE, $file );
+		$scanState->saveQueue( $this->createScanFiles( 1 ) );
+
+		$engine     = $this->fakeEngine();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState );
+		self::assertSame( array(), ScanController::resumeLostChunks( $scanState ), 'nothing resumed on a network' );
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_old' );
+		self::assertSame( array(), $engine->scanned, 'nothing run on a network' );
+
+		$network = false;
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_old' );
+		self::assertNotSame( array(), $engine->scanned, 'a single site runs its own old state' );
 	}
 }

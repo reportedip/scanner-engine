@@ -143,4 +143,22 @@ final class StorageCommandTest extends CliTestCase {
 		self::assertSame( 5, $rows['total']['files'] );
 		self::assertSame( 37, $rows['total']['bytes'] );
 	}
+	/**
+	 * A directory that cannot be listed counts as empty instead of being walked again as its own child.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 * @return void
+	 */
+	public function test_storage_size_skips_a_directory_it_cannot_list(): void {
+		mkdir( $this->storageDir . '/state/locked', 0777, true );
+		file_put_contents( $this->storageDir . '/state/a.php', 'abcde' );
+		// phpcs:ignore Squiz.PHP.Eval.Discouraged -- scandir() fails on an unreadable directory, which a test cannot create on every system.
+		eval( 'namespace ReportedIP\Scanner\Engine\Cli; function scandir( $dir ) { return str_ends_with( rtrim( $dir, "/" ), "locked" ) ? false : \scandir( $dir ); }' );
+
+		self::assertSame( ExitCode::CLEAN, $this->execute( 'size' ) );
+
+		$rows = array_column( FakeWpCli::$tables[0]['items'], null, 'area' );
+		self::assertSame( array( 'files' => 1, 'bytes' => 5 ), array_intersect_key( $rows['state'], array_flip( array( 'files', 'bytes' ) ) ) );
+	}
 }

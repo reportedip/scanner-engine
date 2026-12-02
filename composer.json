@@ -12,7 +12,8 @@
     "minimum-stability": "stable",
     "prefer-stable": true,
     "require": {
-        "php": ">=8.1"
+        "php": ">=8.1",
+        "ext-mbstring": "*"
     },
     "require-dev": {
         "brain/monkey": "^2.6",
@@ -48,7 +49,7 @@
         }
     },
     "extra": {
-        "version": "1.0.9"
+        "version": "1.0.10"
     },
     "scripts": {
         "test": "phpunit",

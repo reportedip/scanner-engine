@@ -91,7 +91,7 @@ final class StorageCommand {
 			'bytes' => 0,
 		);
 
-		foreach ( is_dir( $base ) ? (array) scandir( $base ) : array() as $name ) {
+		foreach ( ( is_dir( $base ) ? scandir( $base ) : false ) ?: array() as $name ) {
 			$path = $base . '/' . $name;
 			if ( '.' === $name || '..' === $name || is_link( $path ) ) {
 				continue;
@@ -179,7 +179,7 @@ final class StorageCommand {
 	 * @return int Files removed.
 	 */
 	private function prunePattern( string $prefix, int $keep ): int {
-		$files = array_merge( (array) glob( $prefix . '*.php' ), (array) glob( $prefix . '*.json' ) );
+		$files = array_merge( glob( $prefix . '*.php' ) ?: array(), glob( $prefix . '*.json' ) ?: array() );
 
 		usort(
 			$files,
@@ -210,7 +210,7 @@ final class StorageCommand {
 			'bytes' => 0,
 		);
 
-		foreach ( (array) scandir( $dir ) as $name ) {
+		foreach ( scandir( $dir ) ?: array() as $name ) {
 			$path = $dir . '/' . $name;
 			if ( '.' === $name || '..' === $name || is_link( $path ) ) {
 				continue;

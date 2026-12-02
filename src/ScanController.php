@@ -428,7 +428,8 @@ class ScanController {
 		$lock = self::acquireLock( $this->scanState, $kind );
 		if ( $lock === false ) {
 			/** Another chunk holds the lock: secure the follow-up chunk of an owned scan through cron. */
-			if ( ( $this->scanState->loadState( $kind )['scan_id'] ?? null ) === $scanId ) {
+			$held = $this->scanState->loadState( $kind );
+			if ( $held !== null && $held['scan_id'] === $scanId && ScanState::ownedByCurrentSite( $held ) ) {
 				$this->scheduleNextChunk( $kind, $scanId );
 			}
 			return;
@@ -436,7 +437,7 @@ class ScanController {
 
 		try {
 			$state = $this->scanState->loadState( $kind );
-			if ( $state === null || (string) ( $state['scan_id'] ?? '' ) !== $scanId ) {
+			if ( $state === null || (string) ( $state['scan_id'] ?? '' ) !== $scanId || ! ScanState::ownedByCurrentSite( $state ) ) {
 				return;
 			}
 
@@ -536,7 +537,8 @@ class ScanController {
 		$scanState = $scanState ?? new ScanState();
 		$resumed   = array();
 		foreach ( self::CHUNK_HOOKS as $kind => $event ) {
-			if ( $scanState->loadState( $kind ) === null ) {
+			$state = $scanState->loadState( $kind );
+			if ( $state === null || ! ScanState::ownedByCurrentSite( $state ) ) {
 				continue;
 			}
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.10] - 2026-12-02
+
+### Fixed
+- Multisite: a site no longer resumes or runs a scan another site started. The scan state records its site (`blog_id`); `resumeLostChunks()` and `runChunk()` leave a state of another site alone, so a sub site whose WP-Cron fires plans no chunk of the main site's scan and never scans its own tables under the cursor of the main site's database scan. The database scan of a sub site keeps its state and lock in files of its own (`db-scan-state-<id>`, `db-scan-<id>.lock`), so the database scans of several sites run side by side instead of turning each other away as "already running". The file scan keeps one state per network. A state written by an earlier version carries no site: on a network no site runs it and it ends as stale (the scan starts again on its next schedule), outside a network it stays the site's.
+- `storage size` and `storage prune` treat a directory they cannot list as empty; before, `size` walked such a directory again as its own child until the path got too long.
+
+### Changed
+- `composer.json` requires `ext-mbstring`: a host without it gets a Composer error instead of a fatal error in the scan.
+
 ## [1.0.9] - 2026-12-02
 
 ### Added

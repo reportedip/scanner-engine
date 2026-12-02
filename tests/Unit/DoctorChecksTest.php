@@ -288,6 +288,7 @@ final class DoctorChecksTest extends CliTestCase {
 	 */
 	public function test_cron_on_a_sub_site_names_the_main_site_for_the_file_scan(): void {
 		Functions\when( 'is_multisite' )->justReturn( true );
+		Functions\when( 'get_current_blog_id' )->justReturn( 2 );
 		Functions\when( 'is_main_site' )->justReturn( false );
 		Functions\when( 'wp_date' )->justReturn( '2026-12-03 01:00' );
 		$this->schedule( array( 'test_db_scan' => time() + DAY_IN_SECONDS ) );

@@ -98,6 +98,7 @@ class ScanState {
 		return array(
 			'kind'                   => self::KIND_FILE,
 			'scan_id'                => $scan_id,
+			'blog_id'                => self::currentBlogId(),
 			'phase'                  => 'enumerating',
 			'started_at'             => time(),
 			'updated_at'             => time(),
@@ -128,6 +129,7 @@ class ScanState {
 		return array(
 			'kind'       => self::KIND_DB,
 			'scan_id'    => $scan_id,
+			'blog_id'    => self::currentBlogId(),
 			'phase'      => 'posts',
 			'started_at' => time(),
 			'updated_at' => time(),
@@ -167,7 +169,7 @@ class ScanState {
 	 * @return array<string, mixed>|null State, or null (no state or a corrupt one).
 	 */
 	public function loadState( string $kind ): ?array {
-		$filename = self::STATE_FILES[ $kind ] ?? null;
+		$filename = self::siteFile( self::STATE_FILES, $kind );
 		if ( $filename === null ) {
 			return null;
 		}
@@ -188,7 +190,7 @@ class ScanState {
 	 * @return array<string, mixed> The saved state (with a fresh updated_at).
 	 */
 	public function saveState( string $kind, array $state ): array {
-		$filename = self::STATE_FILES[ $kind ] ?? null;
+		$filename = self::siteFile( self::STATE_FILES, $kind );
 		if ( $filename === null ) {
 			return $state;
 		}
@@ -207,7 +209,7 @@ class ScanState {
 	 * @return void
 	 */
 	public function deleteState( string $kind ): void {
-		$filename = self::STATE_FILES[ $kind ] ?? null;
+		$filename = self::siteFile( self::STATE_FILES, $kind );
 		if ( $filename === null ) {
 			return;
 		}
@@ -266,7 +268,7 @@ class ScanState {
 	 * @return string Absolute path, or '' for an unknown scan kind.
 	 */
 	public function lockFilePath( string $kind ): string {
-		$name = self::LOCK_FILES[ $kind ] ?? '';
+		$name = (string) self::siteFile( self::LOCK_FILES, $kind );
 		if ( $name === '' ) {
 			return '';
 		}
@@ -293,6 +295,50 @@ class ScanState {
 		update_option( $option, $meta, false );
 
 		return $entry['started'];
+	}
+
+	/**
+	 * Whether the state belongs to the current site. On a network every site runs its own scan chain through its own
+	 * cron option, so a site must not resume or run a scan another site started. A state written before 1.0.10 carries
+	 * no site: on a network it may be any site's, so no site runs it and it ends as stale; outside a network it is the site's.
+	 *
+	 * @since 1.0.10
+	 *
+	 * @param array<string, mixed> $state State.
+	 * @return bool
+	 */
+	public static function ownedByCurrentSite( array $state ): bool {
+		if ( ! isset( $state['blog_id'] ) ) {
+			return ! is_multisite();
+		}
+		return (int) $state['blog_id'] === self::currentBlogId();
+	}
+
+	/**
+	 * ID of the current site, 1 outside a network.
+	 *
+	 * @return int
+	 */
+	private static function currentBlogId(): int {
+		return is_multisite() ? (int) get_current_blog_id() : 1;
+	}
+
+	/**
+	 * File name of a scan kind. The database scan reads the tables of its own site, so on a network each sub site keeps
+	 * its database state and lock beside the main site's; the file tree is shared, its state stays one per network.
+	 *
+	 * @param array<string, string> $files File names per scan kind.
+	 * @param string                $kind  Scan kind.
+	 * @return string|null File name, or null for an unknown scan kind.
+	 */
+	private static function siteFile( array $files, string $kind ): ?string {
+		$name = $files[ $kind ] ?? null;
+		if ( $name === null || $kind !== self::KIND_DB || ! is_multisite() || is_main_site() ) {
+			return $name;
+		}
+
+		$dot = (int) strrpos( $name, '.' );
+		return substr( $name, 0, $dot ) . '-' . self::currentBlogId() . substr( $name, $dot );
 	}
 
 	/**
