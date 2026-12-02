@@ -214,7 +214,9 @@ final class Doctor {
 	/**
 	 * Scheduled scanner events; warns when the file or the database scan is missing, or when a planned event (both scans,
 	 * the weekly overview, the feed sync of a host that plans one, the next chunk of a running scan) is due for more than
-	 * OVERDUE_AFTER. The advice follows DISABLE_WP_CRON: without WP-Cron only the system cron job runs the events.
+	 * OVERDUE_AFTER. The advice follows DISABLE_WP_CRON: without WP-Cron only the system cron job runs the events. A sub
+	 * site that leaves the scheduled file scan to the main site (ScanController::defersFileScan()) does not need its
+	 * own file scan event. The advice for a missing scan keeps the configured frequency.
 	 *
 	 * A running scan whose next chunk is not planned (the event got lost) or that made no progress for STALLED_AFTER counts
 	 * as overdue too, with the time since its last progress.
@@ -224,8 +226,9 @@ final class Doctor {
 	 * @return array{id: string, status: string, detail: string, next: string}
 	 */
 	private static function cron( string $commandPrefix, ScanState $scanState ): array {
-		$planned = array();
-		$missing = array();
+		$planned  = array();
+		$missing  = array();
+		$deferred = ScanController::defersFileScan();
 		$overdue = array();
 		foreach ( array(
 			'scan'    => __( 'file scan', 'reportedip-malware-scanner' ),
@@ -235,6 +238,10 @@ final class Doctor {
 		) as $event => $label ) {
 			$hook = Runtime::host()->hookName( $event );
 			$next = wp_next_scheduled( $hook );
+			if ( $next === false && 'scan' === $event && $deferred ) {
+				$planned[] = __( 'on the main site', 'reportedip-malware-scanner' );
+				continue;
+			}
 			if ( $next === false ) {
 				if ( $label !== '' ) {
 					$missing[] = $label;
@@ -289,10 +296,10 @@ final class Doctor {
 				? __( 'WP-Cron is switched off on this site (DISABLE_WP_CRON). Check that the system cron job runs wp cron event run --due-now every five minutes.', 'reportedip-malware-scanner' )
 				: __( 'WP-Cron did not run these events. Open the site once, or have the server run wp cron event run --due-now every five minutes.', 'reportedip-malware-scanner' );
 
-			return self::row( 'cron', 'warn', implode( '; ', $found ), $missing !== array() ? self::command( $commandPrefix, 'scan schedule --frequency=weekly' ) : $advice );
+			return self::row( 'cron', 'warn', implode( '; ', $found ), $missing !== array() ? self::command( $commandPrefix, 'scan schedule' ) : $advice );
 		}
 
-		/* translators: 1: date and time of the next file scan, 2: date and time of the next database scan */
+		/* translators: 1: date and time of the next file scan, or the text on the main site, 2: date and time of the next database scan */
 		return self::row( 'cron', 'ok', sprintf( __( 'Next file scan %1$s, next database scan %2$s', 'reportedip-malware-scanner' ), $planned[0], $planned[1] ) );
 	}
 

@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.0.9] - 2026-12-02
+
+### Added
+- Filter `reportedip_scanner_network_owns_file_scan` (default `true`) and `ScanController::defersFileScan()`: a host whose plugin is not active on the main site of a network returns `false`, then a sub site keeps and runs its own scheduled file scan as before 1.0.8.
+
+### Changed
+- Doctor `cron`: a sub site that leaves the scheduled file scan to the main site needs no own file scan event; the row stays ok and says "Next file scan on the main site". A missing scan advises `scan schedule` without a frequency, so the configured frequency of the database scan stays.
+- `scan schedule` on such a sub site reports the database scan it planned instead of failing for the missing file scan.
+
 ## [1.0.8] - 2026-12-02
 
 ### Added

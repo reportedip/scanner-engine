@@ -326,6 +326,19 @@ class ScanController {
 	}
 
 	/**
+	 * Whether this site is a sub site that leaves the scheduled file scan to the main site of its network. A host whose
+	 * plugin is not active on the main site turns it off with the filter reportedip_scanner_network_owns_file_scan, so
+	 * the sub site scans the files on schedule itself.
+	 *
+	 * @since 1.0.9
+	 *
+	 * @return bool
+	 */
+	public static function defersFileScan(): bool {
+		return is_multisite() && ! is_main_site() && (bool) apply_filters( 'reportedip_scanner_network_owns_file_scan', true );
+	}
+
+	/**
 	 * Starts a new scan and runs the first chunk inline.
 	 *
 	 * Refuses to start when a fresh state already exists (a scan is running); an orphaned state is stale-finalized first.
@@ -341,7 +354,7 @@ class ScanController {
 		 * One file scan per network: the sites share the file tree and the ledger, so only the main site scans it on
 		 * schedule. A sub site drops its own file scan schedule the first time it fires; a manual scan still runs there.
 		 */
-		if ( $kind === ScanState::KIND_FILE && $trigger === 'cron' && is_multisite() && ! is_main_site() ) {
+		if ( $kind === ScanState::KIND_FILE && $trigger === 'cron' && self::defersFileScan() ) {
 			wp_unschedule_hook( Runtime::host()->hookName( 'scan' ) );
 			return null;
 		}

@@ -1389,6 +1389,11 @@ final class ScanControllerTest extends TestCase {
 		Functions\when( 'is_main_site' )->justReturn( true );
 		self::assertIsArray( $controller->start( ScanState::KIND_FILE, 'cron' ) );
 		self::assertCount( 1, $dropped );
+
+		Functions\when( 'is_main_site' )->justReturn( false );
+		Filters\expectApplied( 'reportedip_scanner_network_owns_file_scan' )->andReturn( false );
+		self::assertIsArray( $controller->start( ScanState::KIND_FILE, 'cron' ), 'the host turned the guard off: the sub site scans on schedule' );
+		self::assertCount( 1, $dropped );
 	}
 
 	/**

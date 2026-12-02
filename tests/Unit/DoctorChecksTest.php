@@ -211,7 +211,7 @@ final class DoctorChecksTest extends CliTestCase {
 
 		$by_id = array_column( $rows, null, 'id' );
 		self::assertSame( 'Run: wp my-scanner scan run', $by_id['last_scan']['next'] );
-		self::assertSame( 'Run: wp my-scanner scan schedule --frequency=weekly', $by_id['cron']['next'] );
+		self::assertSame( 'Run: wp my-scanner scan schedule', $by_id['cron']['next'] );
 	}
 
 	/**
@@ -281,6 +281,28 @@ final class DoctorChecksTest extends CliTestCase {
 	}
 
 	/**
+	 * A sub site leaves the scheduled file scan to the main site: no own file scan event is no finding, the row names the
+	 * main site. When the host turns that off (plugin not active on the main site), the missing event warns again.
+	 *
+	 * @return void
+	 */
+	public function test_cron_on_a_sub_site_names_the_main_site_for_the_file_scan(): void {
+		Functions\when( 'is_multisite' )->justReturn( true );
+		Functions\when( 'is_main_site' )->justReturn( false );
+		Functions\when( 'wp_date' )->justReturn( '2026-12-03 01:00' );
+		$this->schedule( array( 'test_db_scan' => time() + DAY_IN_SECONDS ) );
+
+		$cron = $this->cron();
+
+		self::assertSame( array( 'ok', 'Next file scan on the main site, next database scan 2026-12-03 01:00', '-' ), array( $cron['status'], $cron['detail'], $cron['next'] ) );
+
+		Filters\expectApplied( 'reportedip_scanner_network_owns_file_scan' )->andReturn( false );
+		$cron = $this->cron();
+
+		self::assertSame( array( 'warn', 'Not scheduled: file scan', 'Run: wp my-scanner scan schedule' ), array( $cron['status'], $cron['detail'], $cron['next'] ) );
+	}
+
+	/**
 	 * A missing and an overdue scan show in one row; the next step plans the missing one first.
 	 *
 	 * @return void
@@ -292,7 +314,7 @@ final class DoctorChecksTest extends CliTestCase {
 
 		self::assertSame( 'warn', $cron['status'] );
 		self::assertSame( 'Not scheduled: file scan; Overdue: test_db_scan (3 hours)', $cron['detail'] );
-		self::assertSame( 'Run: wp my-scanner scan schedule --frequency=weekly', $cron['next'] );
+		self::assertSame( 'Run: wp my-scanner scan schedule', $cron['next'] );
 	}
 
 	/**

@@ -310,7 +310,7 @@ final class ScanCommand {
 
 		do_action( Runtime::host()->hookName( 'schedule' ), $frequency, $disabled ); // phpcs:ignore WordPress.NamingConventions.PrefixAllGlobals.DynamicHooknameFound -- the host names its own hook
 
-		$next = wp_next_scheduled( Runtime::host()->hookName( 'scan' ) );
+		$next = wp_next_scheduled( Runtime::host()->hookName( ScanController::defersFileScan() ? 'db_scan' : 'scan' ) );
 
 		if ( $disabled === ( $next !== false ) ) {
 			Output::error( $disabled ? 'The host kept the scans scheduled.' : 'The host scheduled no scan. On multisite only the main site schedules the scans.' );

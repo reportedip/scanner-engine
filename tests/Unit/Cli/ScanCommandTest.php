@@ -519,4 +519,27 @@ final class ScanCommandTest extends CliTestCase {
 		self::assertSame( ExitCode::NOT_STARTED, $this->exitCode( static fn() => ( new ScanCommand() )->schedule( array(), array() ) ) );
 		self::assertStringContainsString( 'scheduled no scan', $this->output() );
 	}
+
+	/**
+	 * A sub site that leaves the file scan to the main site plans only its database scan; schedule reports that one and
+	 * keeps the frequency of the settings when none is given.
+	 *
+	 * @return void
+	 */
+	public function test_schedule_on_a_sub_site_reports_the_database_scan(): void {
+		$this->register( $this->finishedController( array() ) );
+		Functions\when( 'is_multisite' )->justReturn( true );
+		Functions\when( 'is_main_site' )->justReturn( false );
+		Functions\when( 'wp_next_scheduled' )->alias( static fn( string $hook ) => 'test_db_scan' === $hook ? 1767225600 : false );
+		$calls = array();
+		Actions\expectDone( 'test_schedule' )->once()->whenHappen(
+			static function ( string $frequency ) use ( &$calls ): void {
+				$calls[] = $frequency;
+			}
+		);
+
+		self::assertSame( 0, $this->exitCode( static fn() => ( new ScanCommand() )->schedule( array(), array() ) ) );
+		self::assertStringContainsString( 'next run ' . gmdate( 'Y-m-d H:i', 1767225600 ), $this->output() );
+		self::assertSame( array( 'weekly' ), $calls, 'the frequency of the settings stays' );
+	}
 }
