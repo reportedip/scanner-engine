@@ -151,13 +151,17 @@ class NotificationManager {
 	/**
 	 * Sends the weekly digest about open findings.
 	 *
-	 * Skipped (return false) when the ledger has no open entries.
+	 * Skipped (return false) when auto email is off, the same switch as for the immediate mail, or when the ledger has no
+	 * open entries.
 	 *
 	 * @param array<string, mixed> $settings Plugin-Settings.
 	 * @return bool True when a mail was sent.
 	 */
 	public function sendWeeklyDigest( array $settings ): bool {
-		$settings    = $this->resolveSettings( $settings );
+		$settings = $this->resolveSettings( $settings );
+		if ( empty( $this->setting( $settings, 'auto_email' ) ) ) {
+			return false;
+		}
 		$openEntries = $this->ledger->getOpenEntries();
 
 		if ( count( $openEntries ) === 0 ) {

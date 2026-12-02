@@ -561,6 +561,32 @@ final class DoctorChecksTest extends CliTestCase {
 			self::assertSame( array( 'php', 'storage', 'wporg', 'themes', 'cron', 'last_scan', 'verifier', 'open_findings' ), array_column( Doctor::checks( $this->controller(), 'wp my-scanner' ), 'id' ) );
 		}
 	}
+
+	/**
+	 * The wordpress.org row names a plugin folder that holds another package than the wordpress.org plugin of its name,
+	 * from the cached set alone, and warns with the command that names its differing files.
+	 *
+	 * @return void
+	 */
+	public function test_wporg_row_names_a_slug_mismatch(): void {
+		Functions\when( 'wp_normalize_path' )->alias( static fn( string $path ): string => str_replace( '\\', '/', $path ) );
+		Functions\when( 'wp_get_themes' )->justReturn( array() );
+		Functions\when( 'get_theme_root' )->justReturn( WP_CONTENT_DIR . '/themes' );
+		Functions\when( 'wp_remote_get' )->alias(
+			static function (): void {
+				throw new \LogicException( 'the doctor must not ask wordpress.org for checksums' );
+			}
+		);
+		Functions\when( 'get_plugins' )->justReturn( array( 'facet-example/facet-example.php' => array( 'Version' => '1.0.1' ) ) );
+		mkdir( $this->storageDir . '/checksums/plugins', 0777, true );
+		file_put_contents( $this->storageDir . '/checksums/plugins/facet-example-1.0.1.json', (string) json_encode( array( 'strings.php' => array( 'md5' => md5( 's' ) ) ) ) );
+
+		$row = array_column( Doctor::checks( new ScanController( null, null, new \ReportedIP\Scanner\Engine\Whitelist\WhitelistManager() ), 'wp my-scanner' ), null, 'id' )['wporg'];
+		self::assertSame( 'warn', $row['status'] );
+		self::assertSame( 'api.wordpress.org answers; not compared, another package than on wordpress.org under the same name: facet-example', $row['detail'] );
+		self::assertSame( 'Make sure these plugins come from their vendor; wp my-scanner checksums verify --plugin=facet-example names their PHP files that differ from wordpress.org.', $row['next'] );
+	}
+
 	/**
 	 * The theme row: without a theme provider themes are checked for findings only, with one it counts the themes with a
 	 * cached set and sends nothing.
@@ -575,6 +601,7 @@ final class DoctorChecksTest extends CliTestCase {
 		self::assertSame( 'Themes are checked for findings.', array_column( Doctor::checks( $this->controller(), 'wp my-scanner' ), null, 'id' )['themes']['detail'], 'a host words the row itself' );
 
 		Functions\when( 'wp_get_themes' )->justReturn( array() );
+		Functions\when( 'get_plugins' )->justReturn( array() );
 		$manager = new \ReportedIP\Scanner\Engine\Whitelist\WhitelistManager();
 		$manager->set_theme_checksums_provider(
 			new class() implements \ReportedIP\Scanner\Engine\Contracts\ThemeChecksumsInterface {

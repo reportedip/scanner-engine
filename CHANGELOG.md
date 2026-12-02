@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.0.8] - 2026-12-02
+
+### Added
+- `checksums verify --format=json` names the paths behind the counts: `modified_paths` and `added_paths`, at most 50 per package; `modified_files` and `added_files` keep the full count. The table output is unchanged.
+- `WhitelistManager::slug_mismatches()`: plugins whose folder holds another package than the wordpress.org plugin of their name, from the cached sets only.
+
+### Changed
+- The weekly overview follows `auto_email` like the immediate and the priority mail: with mails off nothing goes out.
+- Multisite: one scheduled file scan per network. The sites share the file tree and the findings ledger, so a scheduled (`cron`) file scan only runs on the main site; on a sub site it removes its own file scan event the first time it fires and does nothing. Manual file scans and the database scans of every site run as before. The scheduled file scan uses the settings of the main site: when it leaves uploads out, `uploads/sites/<n>` of the sub sites stays out too.
+- `checksums verify`: the `wp-config-sample.php` of an English core package on a site in another language is also compared with the core set of the site language (asked once, cached for a day), so the localized sample of an earlier install is no change. Without that set, on an English site and for a localized package it stays modified.
+- `checksums verify`: a plugin folder that holds another package than the wordpress.org plugin of its name (a vendor build that reuses a closed wordpress.org slug) is `no_checksums` with the reason `slug_mismatch` and a warning, instead of `modified`. All three must hold: the update data of WordPress does not list the folder as `w.org/plugins/<slug>`, no plugin header names wordpress.org (Plugin URI, Author URI, Update URI), and more than half of the PHP files of the wordpress.org set are missing from the folder (deleted styles, images or language files do not count). A forged header on an intact package keeps the comparison. Its PHP files that differ from the set are still listed as modified and make the command exit with 1, like a modified package. The scan itself is unchanged: the set stays in use, the files run through signatures and heuristics, a file the set does not list keeps its severity. The doctor row `wporg` names such plugins and warns, with the command that lists their differing files; it reads a cached set only for plugins neither the update data nor a header ties to wordpress.org.
+
 ## [1.0.7] - 2026-12-02
 
 ### Added

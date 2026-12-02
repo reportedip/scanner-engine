@@ -179,7 +179,8 @@ namespace WP_CLI\Utils {
 			foreach ( (array) $items as $item ) {
 				$values = array();
 				foreach ( (array) $fields as $field ) {
-					$values[] = (string) ( ( (array) $item )[ $field ] ?? '' );
+					$value    = ( (array) $item )[ $field ] ?? '';
+					$values[] = is_array( $value ) ? (string) json_encode( $value ) : (string) $value;
 				}
 				FakeWpCli::$output[] = array( 'table', implode( ' | ', $values ) );
 			}

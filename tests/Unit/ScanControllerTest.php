@@ -1346,6 +1346,52 @@ final class ScanControllerTest extends TestCase {
 	}
 
 	/**
+	 * On multisite only the main site runs the scheduled file scan; a sub site drops its schedule, a manual scan and the
+	 * scheduled database scan still run there.
+	 *
+	 * @return void
+	 */
+	public function test_a_sub_site_drops_its_scheduled_file_scan(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+		Functions\when( 'wp_generate_password' )->justReturn( 'abcd1234' );
+		Functions\when( 'is_multisite' )->justReturn( true );
+		Functions\when( 'is_main_site' )->justReturn( false );
+		Runtime::setHost( new FakeHost( array( 'scan_uploads' => false ) ) );
+		$dropped = array();
+		Functions\when( 'wp_unschedule_hook' )->alias(
+			static function ( string $hook ) use ( &$dropped ): int {
+				$dropped[] = $hook;
+				return 1;
+			}
+		);
+
+		$enumerator = $this->createMock( FileEnumerator::class );
+		$enumerator->method( 'get_default_scan_paths' )->willReturn( array() );
+		$enumerator->method( 'enumerate' )->willReturn(
+			array(
+				'files'          => array(),
+				'scan_paths'     => array(),
+				'excluded_paths' => array(),
+			)
+		);
+		$engine     = $this->fakeEngine();
+		$scanState  = $this->scanState();
+		$controller = new ScanController( $engine, $this->fakeDbScanner(), $this->fakeWhitelistManager(), $scanState, $enumerator );
+
+		self::assertNull( $controller->start( ScanState::KIND_FILE, 'cron' ) );
+		self::assertSame( array( Runtime::host()->hookName( 'scan' ) ), $dropped );
+		self::assertNull( $scanState->loadState( ScanState::KIND_FILE ) );
+
+		self::assertIsArray( $controller->start( ScanState::KIND_FILE, 'manual' ) );
+		self::assertIsArray( $controller->start( ScanState::KIND_DB, 'cron' ) );
+		self::assertCount( 1, $dropped );
+
+		Functions\when( 'is_main_site' )->justReturn( true );
+		self::assertIsArray( $controller->start( ScanState::KIND_FILE, 'cron' ) );
+		self::assertCount( 1, $dropped );
+	}
+
+	/**
 	 * Db stale finalize produces a timeout.
 	 *
 	 * @return void

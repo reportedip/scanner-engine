@@ -73,7 +73,7 @@ final class Doctor {
 		$rows = array(
 			self::php(),
 			self::storage(),
-			self::wporg(),
+			self::wporg( $controller, $commandPrefix ),
 			self::themes( $controller ),
 			self::cron( $commandPrefix, $controller->getScanState() ),
 			self::lastScan( $controller, $commandPrefix ),
@@ -169,16 +169,35 @@ final class Doctor {
 	}
 
 	/**
-	 * Reachability of wp.org, which serves the checksums.
+	 * Reachability of wp.org, which serves the checksums, and the plugins whose folder holds another package than the
+	 * wordpress.org plugin of their name (slug_mismatch, from the cached sets).
 	 *
+	 * A mismatch warns: the folder is not compared, so the operator has to make sure the plugin comes from its vendor.
+	 *
+	 * @param ScanController $controller    Controller of the host.
+	 * @param string         $commandPrefix Command prefix.
 	 * @return array{id: string, status: string, detail: string, next: string}
 	 */
-	private static function wporg(): array {
+	private static function wporg( ScanController $controller, string $commandPrefix ): array {
 		$response = wp_remote_head( self::WPORG_PROBE, array( 'timeout' => 5 ) );
 		$code     = is_wp_error( $response ) ? 0 : (int) wp_remote_retrieve_response_code( $response );
+		$manager  = $controller->getWhitelistManager();
+		$others   = $manager instanceof WhitelistManager ? $manager->slug_mismatches() : array();
+		/* translators: %s: comma separated plugin folders */
+		$mismatch = array() === $others ? '' : '; ' . sprintf( __( 'not compared, another package than on wordpress.org under the same name: %s', 'reportedip-malware-scanner' ), implode( ', ', $others ) );
 
 		if ( $code === 200 ) {
-			return self::row( 'wporg', 'ok', __( 'api.wordpress.org answers', 'reportedip-malware-scanner' ) );
+			if ( '' === $mismatch ) {
+				return self::row( 'wporg', 'ok', __( 'api.wordpress.org answers', 'reportedip-malware-scanner' ) );
+			}
+
+			return self::row(
+				'wporg',
+				'warn',
+				__( 'api.wordpress.org answers', 'reportedip-malware-scanner' ) . $mismatch,
+				/* translators: %s: command that compares one plugin, for example wp reportedip-scanner checksums verify --plugin=example */
+				sprintf( __( 'Make sure these plugins come from their vendor; %s names their PHP files that differ from wordpress.org.', 'reportedip-malware-scanner' ), trim( $commandPrefix . ' checksums verify --plugin=' . $others[0] ) )
+			);
 		}
 
 		$reason = is_wp_error( $response ) ? $response->get_error_message() : 'HTTP ' . $code;
@@ -187,7 +206,7 @@ final class Doctor {
 			'wporg',
 			'warn',
 			/* translators: %s: reason of the failed request, for example HTTP 503 */
-			sprintf( __( 'api.wordpress.org unreachable (%s), files without checksums stay unverified', 'reportedip-malware-scanner' ), $reason ),
+			sprintf( __( 'api.wordpress.org unreachable (%s), files without checksums stay unverified', 'reportedip-malware-scanner' ), $reason ) . $mismatch,
 			__( 'Allow outgoing HTTPS to api.wordpress.org and downloads.wordpress.org.', 'reportedip-malware-scanner' )
 		);
 	}

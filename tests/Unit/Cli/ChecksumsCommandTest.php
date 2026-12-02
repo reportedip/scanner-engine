@@ -197,6 +197,66 @@ final class ChecksumsCommandTest extends FindingsCliTestCase {
 		self::assertSame( 1, $this->rows()['plugin:demo-tamper']['modified_files'] );
 		self::assertStringContainsString( 'plugin:demo-tamper: modified inc/changed.php', $this->output() );
 		self::assertStringNotContainsString( 'Checked', $this->output() );
+		self::assertSame( array( 'inc/changed.php' ), $this->rows()['plugin:demo-tamper']['modified_paths'] );
+		self::assertSame( array(), $this->rows()['plugin:demo-tamper']['added_paths'] );
+		self::assertSame( array( 'package', 'version', 'status', 'modified_files', 'added_files', 'reason', 'modified_paths', 'added_paths' ), FakeWpCli::$tables[0]['fields'] );
+	}
+
+	/**
+	 * The JSON output names at most 50 modified paths per package, the column keeps the full count; the table has no paths.
+	 *
+	 * @return void
+	 */
+	public function test_checksums_json_names_paths_up_to_fifty(): void {
+		$this->plugins = array( 'demo-many/demo.php' => array( 'Version' => '1.0' ) );
+		$md5s          = array();
+		for ( $i = 0; $i < 60; $i++ ) {
+			$this->createFile( sprintf( 'wp-content/plugins/demo-many/f%02d.php', $i ), 'changed' );
+			$md5s[ sprintf( 'f%02d.php', $i ) ] = md5( 'original' );
+		}
+		$this->answers = array( 'plugin-checksums/demo-many/1.0' => $this->pluginChecksums( $md5s ) );
+
+		self::assertSame( ExitCode::FINDINGS, $this->verify( array( 'plugin' => 'demo-many', 'format' => 'json' ) ) );
+		$row = $this->rows()['plugin:demo-many'];
+		self::assertSame( 60, $row['modified_files'] );
+		self::assertCount( 50, $row['modified_paths'] );
+		self::assertSame( 'f00.php', $row['modified_paths'][0] );
+
+		FakeWpCli::reset();
+		$this->verify( array( 'plugin' => 'demo-many' ) );
+		self::assertArrayNotHasKey( 'modified_paths', $this->rows()['plugin:demo-many'] );
+	}
+
+	/**
+	 * A folder with another package than the wordpress.org plugin of its name is no_checksums with slug_mismatch, named in
+	 * a warning together with its PHP files that differ from the set; a differing PHP file fails the command like a modified
+	 * package, without one it exits clean.
+	 *
+	 * @return void
+	 */
+	public function test_checksums_names_a_slug_mismatch(): void {
+		$this->plugins = array( 'facet-example/facet-example.php' => array( 'Version' => '1.0.1' ) );
+		$this->createFile( 'wp-content/plugins/facet-example/facet-example.php', '<?php // vendor build' );
+		$this->answers = array(
+			'plugin-checksums/facet-example/1.0.1' => $this->pluginChecksums(
+				array(
+					'facet-example.php' => md5( 'wporg main' ),
+					'strings.php'       => md5( 'wporg strings' ),
+					'admin.php'         => md5( 'wporg admin' ),
+					'readme.txt'        => md5( 'wporg readme' ),
+				)
+			),
+		);
+
+		self::assertSame( ExitCode::FINDINGS, $this->verify( array( 'plugin' => 'facet-example' ) ) );
+		self::assertSame( array( 'no_checksums', 'slug_mismatch' ), array( $this->rows()['plugin:facet-example']['status'], $this->rows()['plugin:facet-example']['reason'] ) );
+		self::assertStringContainsString( 'plugin:facet-example: the folder holds another package than the wordpress.org plugin of this name', $this->output() );
+		self::assertStringContainsString( 'plugin:facet-example: modified facet-example.php', $this->output(), 'its PHP files that differ from the set are named' );
+
+		FakeWpCli::reset();
+		$this->createFile( 'wp-content/plugins/facet-example/facet-example.php', 'wporg main' );
+		self::assertSame( ExitCode::CLEAN, $this->verify( array( 'plugin' => 'facet-example' ) ), 'no differing PHP file, nothing to fail on' );
+		self::assertSame( 'slug_mismatch', $this->rows()['plugin:facet-example']['reason'] );
 	}
 
 	/**

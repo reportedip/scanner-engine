@@ -952,6 +952,20 @@ final class NotificationManagerTest extends TestCase {
 	}
 
 	/**
+	 * Weekly digest follows the auto email switch like the immediate mail.
+	 *
+	 * @return void
+	 */
+	public function test_weekly_digest_is_skipped_when_auto_email_is_off(): void {
+		Functions\expect( 'wp_mail' )->never();
+		$this->ledger->shouldReceive( 'getOpenEntries' )->andReturn(
+			array( 'file:aaa' => $this->newEntry( array( 'severity' => 'critical' ) ) )
+		);
+
+		self::assertFalse( $this->manager()->sendWeeklyDigest( array_merge( $this->settings(), array( 'auto_email' => '' ) ) ) );
+	}
+
+	/**
 	 * Weekly digest groups open findings by severity.
 	 *
 	 * @return void

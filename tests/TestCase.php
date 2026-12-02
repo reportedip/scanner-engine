@@ -37,6 +37,7 @@ abstract class TestCase extends PHPUnitTestCase {
 	protected function setUp(): void {
 		parent::setUp();
 		Monkey\setUp();
+		Monkey\Functions\when( 'is_multisite' )->justReturn( false );
 		Runtime::setHost( new FakeHost() );
 	}
 

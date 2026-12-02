@@ -337,6 +337,15 @@ class ScanController {
 	 *                                   running).
 	 */
 	public function start( string $kind, string $trigger, array $options = array() ): ?array {
+		/**
+		 * One file scan per network: the sites share the file tree and the ledger, so only the main site scans it on
+		 * schedule. A sub site drops its own file scan schedule the first time it fires; a manual scan still runs there.
+		 */
+		if ( $kind === ScanState::KIND_FILE && $trigger === 'cron' && is_multisite() && ! is_main_site() ) {
+			wp_unschedule_hook( Runtime::host()->hookName( 'scan' ) );
+			return null;
+		}
+
 		if ( ! $this->hasDetectionData() ) {
 			$this->invalidateLastResult( $kind );
 			return null;

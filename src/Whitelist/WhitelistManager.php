@@ -55,6 +55,11 @@ class WhitelistManager {
 	 */
 	private const PENDING_RELEASE_WINDOW = 2 * DAY_IN_SECONDS;
 
+	/**
+	 * Files PHP runs, by path.
+	 */
+	private const CODE_FILE = '/\.(php\d?|phtml|phar)$/i';
+
 
 	/**
 	 * @var array Loaded whitelist entries
@@ -769,12 +774,13 @@ class WhitelistManager {
 	/**
 	 * Transient key of the core checksums of the installed release and locale.
 	 *
+	 * @param string $locale Locale of the set, the package locale when empty.
 	 * @return string
 	 */
-	private function core_checksums_key(): string {
+	private function core_checksums_key( string $locale = '' ): string {
 		global $wp_version;
 
-		return \ReportedIP\Scanner\Engine\Runtime::host()->optionName( 'core_checksums' ) . '_' . preg_replace( '/[^A-Za-z0-9_.-]/', '_', $wp_version . '_' . self::package_locale() );
+		return \ReportedIP\Scanner\Engine\Runtime::host()->optionName( 'core_checksums' ) . '_' . preg_replace( '/[^A-Za-z0-9_.-]/', '_', $wp_version . '_' . ( '' !== $locale ? $locale : self::package_locale() ) );
 	}
 
 	/**
@@ -1485,12 +1491,19 @@ class WhitelistManager {
 	 * files there (a log or .htaccess the host writes) are no code and stay out. For a theme every code file the set does
 	 * not list counts as added.
 	 *
+	 * The wp-config-sample.php of an English core package on a site in another language is compared with the core set
+	 * of the site language too, so the localized sample of an earlier install is no change; without that set it stays
+	 * modified. A plugin folder that holds another package than the wordpress.org plugin of its name is no_checksums with
+	 * the reason slug_mismatch (see is_slug_mismatch()); its PHP files that differ from the set are still listed as
+	 * modified.
+	 *
 	 * @param string $kind 'core' | 'plugin' | 'theme'
 	 * @param string $slug Slug of the plugin or theme, ignored for core.
 	 * @return array{status: string, version: string, modified: array<int, string>, added: array<int, string>, reason: string}
 	 *         Status is 'verified', 'modified' (changed or added files), 'no_checksums' (no set for this version) or
 	 *         'unreachable' (the source did not answer). Modified and added list files relative to the package. Reason is
-	 *         set for a theme without a set: no_provider, child_theme, no_folder, no_version or not_listed.
+	 *         set for a theme without a set: no_provider, child_theme, no_folder, no_version or not_listed, for a plugin
+	 *         checksums_pending or slug_mismatch.
 	 */
 	public function verify_package( string $kind, string $slug = '' ): array {
 		global $wp_version;
@@ -1538,6 +1551,22 @@ class WhitelistManager {
 				$modified[] = $path;
 			}
 		}
+		if ( 'core' === $kind && in_array( 'wp-config-sample.php', $modified, true ) && 'en_US' === self::package_locale() && 'en_US' !== get_locale() ) {
+			$localized = $this->locale_core_set( (string) get_locale() );
+			if ( isset( $localized['wp-config-sample.php'] ) && self::checksum_matches( $localized['wp-config-sample.php'], (string) md5_file( $base . 'wp-config-sample.php' ) ) ) {
+				$modified = array_values( array_diff( $modified, array( 'wp-config-sample.php' ) ) );
+			}
+		}
+
+		if ( 'plugin' === $kind && $this->is_slug_mismatch( $slug, $checksums ) ) {
+			return array(
+				'status'   => 'no_checksums',
+				'version'  => $version,
+				'modified' => array_values( preg_grep( self::CODE_FILE, $modified ) ),
+				'added'    => array(),
+				'reason'   => 'slug_mismatch',
+			);
+		}
 
 		if ( 'core' === $kind ) {
 			$added = $this->added_core_files( $checksums );
@@ -1554,6 +1583,146 @@ class WhitelistManager {
 			'added'    => $added,
 			'reason'   => '',
 		);
+	}
+
+	/**
+	 * Whether a plugin folder holds another package than the wordpress.org plugin of the same name (a plugin from GitHub
+	 * or a vendor that reuses a closed wordpress.org slug). All three must hold:
+	 *
+	 * - the update data of WordPress does not list the folder as w.org/plugins/<slug>;
+	 * - no plugin header in the folder names wordpress.org (Plugin URI, Author URI, Update URI);
+	 * - more than half of the PHP files the set lists are missing from the folder. Only PHP counts: deleting styles,
+	 *   images or language files leaves the plugin running, removing most of its PHP files does not.
+	 *
+	 * Everything on disk can be forged, so the header alone never decides; a forged header on an intact package keeps
+	 * the comparison. The scan keeps the set either way: a file the set does not list keeps its severity.
+	 *
+	 * @param string               $slug      Plugin folder.
+	 * @param array<string, mixed> $checksums Set of the installed version.
+	 * @return bool
+	 */
+	private function is_slug_mismatch( string $slug, array $checksums ): bool {
+		return ! $this->vouched_by_wporg( $slug ) && $this->most_code_missing( $slug, $checksums );
+	}
+
+	/**
+	 * Whether WordPress lists the folder as w.org/plugins/<slug> in its update data, or a plugin header in it names
+	 * wordpress.org. Reads only data WordPress holds in memory, no file.
+	 *
+	 * @param string $slug Plugin folder.
+	 * @return bool
+	 */
+	private function vouched_by_wporg( string $slug ): bool {
+		$updates = get_site_transient( 'update_plugins' );
+		foreach ( array( 'response', 'no_update' ) as $list ) {
+			foreach ( is_object( $updates ) && is_array( $updates->$list ?? null ) ? $updates->$list : array() as $file => $item ) {
+				if ( dirname( (string) $file ) === $slug && 'w.org/plugins/' . $slug === ( ( (array) $item )['id'] ?? '' ) ) {
+					return true;
+				}
+			}
+		}
+
+		if ( ! function_exists( 'get_plugins' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		foreach ( get_plugins() as $file => $data ) {
+			if ( dirname( (string) $file ) !== $slug ) {
+				continue;
+			}
+			foreach ( array( 'PluginURI', 'AuthorURI', 'UpdateURI' ) as $field ) {
+				if ( 1 === preg_match( '/\b(?:WordPress|w)\.org\b/i', (string) ( $data[ $field ] ?? '' ) ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether more than half of the PHP files a set lists are missing from the plugin folder; stops as soon as the
+	 * answer is clear. A set without PHP files is never a mismatch.
+	 *
+	 * @param string               $slug      Plugin folder.
+	 * @param array<string, mixed> $checksums Set of the installed version.
+	 * @return bool
+	 */
+	private function most_code_missing( string $slug, array $checksums ): bool {
+		$code  = preg_grep( self::CODE_FILE, array_map( 'strval', array_keys( $checksums ) ) );
+		$total = count( $code );
+		$found = 0;
+		$gone  = 0;
+		foreach ( $code as $path ) {
+			if ( is_file( WP_PLUGIN_DIR . '/' . $slug . '/' . $path ) ) {
+				++$found;
+			} else {
+				++$gone;
+			}
+			if ( 2 * $found >= $total || 2 * $gone > $total ) {
+				break;
+			}
+		}
+
+		return $total > 0 && 2 * $gone > $total;
+	}
+
+	/**
+	 * Plugins whose folder holds another package than the wordpress.org plugin of their name, from the cached sets only
+	 * (no request), for the doctor. A plugin the update data or its header ties to wordpress.org is skipped before its
+	 * set is read.
+	 *
+	 * @since 1.0.8
+	 *
+	 * @return array<int, string> Plugin folders, sorted.
+	 */
+	public function slug_mismatches(): array {
+		if ( ! function_exists( 'get_plugins' ) ) {
+			require_once ABSPATH . 'wp-admin/includes/plugin.php';
+		}
+		$pending    = $this->pending_checksum_slugs;
+		$mismatches = array();
+		foreach ( get_plugins() as $file => $data ) {
+			$slug = dirname( (string) $file );
+			if ( '.' === $slug || in_array( $slug, $mismatches, true ) || empty( $data['Version'] ) || $this->vouched_by_wporg( $slug ) ) {
+				continue;
+			}
+			$set = $this->package_set( 'plugin', $slug, (string) $data['Version'], false );
+			if ( is_array( $set ) && array() !== $set && $this->most_code_missing( $slug, $set ) ) {
+				$mismatches[] = $slug;
+			}
+		}
+		$this->pending_checksum_slugs = $pending;
+		sort( $mismatches );
+
+		return $mismatches;
+	}
+
+	/**
+	 * Core set of another locale for the same release, cached for a day like the set of the package locale; empty when
+	 * wordpress.org has none or does not answer.
+	 *
+	 * @param string $locale Locale, for example de_DE.
+	 * @return array<string, mixed>
+	 */
+	private function locale_core_set( string $locale ): array {
+		global $wp_version;
+
+		$key = $this->core_checksums_key( $locale );
+		$set = get_transient( $key );
+		if ( is_array( $set ) ) {
+			return $set;
+		}
+		$response = wp_remote_get( 'https://api.wordpress.org/core/checksums/1.0/?version=' . rawurlencode( (string) $wp_version ) . '&locale=' . rawurlencode( $locale ), array( 'timeout' => 10 ) );
+		if ( is_wp_error( $response ) || 200 !== (int) wp_remote_retrieve_response_code( $response ) ) {
+			return array();
+		}
+		$data = json_decode( (string) wp_remote_retrieve_body( $response ), true );
+		if ( ! is_array( $data['checksums'] ?? null ) ) {
+			return array();
+		}
+		set_transient( $key, $data['checksums'], DAY_IN_SECONDS );
+
+		return $data['checksums'];
 	}
 
 	/**
