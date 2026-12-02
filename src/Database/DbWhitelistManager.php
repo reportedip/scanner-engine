@@ -29,9 +29,20 @@ if ( ! defined( 'ABSPATH' ) ) {
 class DbWhitelistManager {
 
 	/**
-	 * Keys the scanner builds: post_<id>_<pattern>, option_<id>_<pattern>, user_<id> and cron_<md5>.
+	 * Keys the scanner builds: post_<id>_<pattern>, option_<name>_<pattern> (option_<id>_<pattern> before 1.0.7), user_<id>
+	 * and cron_<md5>.
 	 */
 	public const KEY_PATTERN = '/^(post|option|user|cron)_\S+$/';
+
+	/**
+	 * Option key by option_id as stored before 1.0.7, with the pattern keys of DatabaseScanner::get_option_patterns().
+	 */
+	private const OPTION_ID_KEY = '/^option_(\d+)_(eval|base64_decode|backdoor_transient)$/';
+
+	/**
+	 * Host option key of the flag that the option_id keys were moved to option names (once per site).
+	 */
+	private const MIGRATED_OPTION = 'db_whitelist_option_names';
 
 	/**
 	 * Longest key an imported entry may build, in characters.
@@ -315,6 +326,67 @@ class DbWhitelistManager {
 		if ( ! is_array( $this->whitelist ) ) {
 			$this->whitelist = array();
 		}
+
+		$this->migrate_option_id_keys();
+	}
+
+	/**
+	 * Option approvals stored before 1.0.7 are keyed by option_id (option_<id>_<pattern>). The first load moves each one to
+	 * the name of its option (option_<name>_<pattern>), so it survives a transient written again under a new id, and drops a
+	 * key whose option is gone (option ids are not reused). It runs once per site (host option MIGRATED_OPTION): later loads
+	 * ask the database nothing and never read a key of an option named only with digits as an old id key. A failed query or
+	 * write migrates nothing and leaves the flag unset.
+	 *
+	 * @return void
+	 */
+	private function migrate_option_id_keys() {
+		global $wpdb;
+
+		$flag = \ReportedIP\Scanner\Engine\Runtime::host()->optionName( self::MIGRATED_OPTION );
+		if ( get_option( $flag ) || ! is_object( $wpdb ) ) {
+			return;
+		}
+
+		$legacy = array();
+		foreach ( array_keys( $this->whitelist ) as $key ) {
+			if ( preg_match( self::OPTION_ID_KEY, (string) $key, $m ) === 1 ) {
+				$legacy[ (string) $key ] = array( (int) $m[1], $m[2] );
+			}
+		}
+
+		$moves = array();
+		if ( $legacy !== array() ) {
+			$ids  = array_values( array_unique( array_column( $legacy, 0 ) ) );
+			$rows = $wpdb->get_results( $wpdb->prepare( "SELECT option_id, option_name FROM {$wpdb->options} WHERE option_id IN (" . implode( ',', array_fill( 0, count( $ids ), '%d' ) ) . ')', $ids ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.UnfinishedPrepare
+			if ( ! is_array( $rows ) ) {
+				return;
+			}
+			$names = array_column( $rows, 'option_name', 'option_id' );
+			foreach ( $legacy as $key => list( $id, $pattern ) ) {
+				$moves[ $key ] = isset( $names[ $id ] ) && $names[ $id ] !== '' ? 'option_' . $names[ $id ] . '_' . $pattern : '';
+			}
+		}
+
+		$move = static function ( array $whitelist ) use ( $moves ) {
+			foreach ( $moves as $old => $new ) {
+				if ( isset( $whitelist[ $old ] ) ) {
+					if ( $new !== '' ) {
+						$whitelist[ $new ] = $whitelist[ $old ];
+					}
+					unset( $whitelist[ $old ] );
+				}
+			}
+
+			return $whitelist;
+		};
+
+		if ( $moves !== array() ) {
+			if ( ! $this->user_store()->mutate( $move ) ) {
+				return;
+			}
+			$this->whitelist = $move( $this->whitelist );
+		}
+		update_option( $flag, 1, false );
 	}
 
 	/**

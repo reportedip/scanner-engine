@@ -71,6 +71,7 @@ abstract class CliTestCase extends TestCase {
 		Functions\when( 'get_option' )->justReturn( array() );
 		Functions\when( 'update_option' )->justReturn( true );
 		Functions\when( 'get_transient' )->justReturn( false );
+		Functions\when( 'get_site_transient' )->justReturn( false );
 		Functions\when( 'set_transient' )->justReturn( true );
 		Functions\when( 'delete_transient' )->justReturn( true );
 		Functions\when( 'wp_next_scheduled' )->justReturn( false );

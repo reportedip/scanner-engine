@@ -21,7 +21,7 @@ return array (
     'id' => 'php_backdoor_passthru',
     'severity' => 'high',
     'category' => 'shell',
-    'p64' => 'cGFzc3RocnVccypcKA==',
+    'p64' => 'KD86XnxbXlx3PjokXSlcS3Bhc3N0aHJ1XHMqXCg=',
     'd64' => 'RGlyZWN0IGNvbW1hbmQgcGFzc3Rocm91Z2ggZXhlY3V0aW9u',
   ),
   1 => 

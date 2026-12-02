@@ -302,8 +302,8 @@ class ScanController {
 	 * @return bool
 	 */
 	public function isLocked( string $kind ): bool {
-		$lock = $this->acquireLock( $kind );
-		$this->releaseLock( $lock );
+		$lock = self::acquireLock( $this->scanState, $kind );
+		self::releaseLock( $lock );
 
 		return $lock === false;
 	}
@@ -403,7 +403,7 @@ class ScanController {
 		$this->checksumFetchesThisChunk = 0;
 
 		/** The state is read under the lock: read before it, it can be the stale copy of a chunk that just finished. */
-		$lock = $this->acquireLock( $kind );
+		$lock = self::acquireLock( $this->scanState, $kind );
 		if ( $lock === false ) {
 			/** Another chunk holds the lock: secure the follow-up chunk of an owned scan through cron. */
 			if ( ( $this->scanState->loadState( $kind )['scan_id'] ?? null ) === $scanId ) {
@@ -452,22 +452,23 @@ class ScanController {
 				$this->scanState->saveState( $kind, $state );
 			}
 		} finally {
-			$this->releaseLock( $lock );
+			self::releaseLock( $lock );
 		}
 	}
 
 	/**
 	 * Acquires the chunk lock through a flock file.
 	 *
-	 * @param string $kind Scan-Art (file|db).
+	 * @param ScanState $scanState State persistence.
+	 * @param string    $kind      Scan-Art (file|db).
 	 * @return resource|false|null File handle on success (lock held);
 	 *                             false when another chunk holds the lock;
 	 *                             null when no lock was possible, the caller then
 	 *                             scans on without a lock (progress before perfect
 	 *                             serialization; scan_id plus saveState mitigate races).
 	 */
-	private function acquireLock( string $kind ) {
-		$lockFile = $this->scanState->lockFilePath( $kind );
+	private static function acquireLock( ScanState $scanState, string $kind ) {
+		$lockFile = $scanState->lockFilePath( $kind );
 		if ( $lockFile === '' ) {
 			return null;
 		}
@@ -491,11 +492,50 @@ class ScanController {
 	 * @param resource|false|null $handle Handle from acquireLock().
 	 * @return void
 	 */
-	private function releaseLock( $handle ): void {
+	private static function releaseLock( $handle ): void {
 		if ( is_resource( $handle ) ) {
 			flock( $handle, LOCK_UN );
 			fclose( $handle );
 		}
+	}
+
+	/**
+	 * Plans the next chunk of a running scan whose chunk event got lost (WP-Cron writers that overwrite the cron option drop
+	 * single events). A host calls it on an admin or cron request. Skips a scan whose event exists and one whose chunk holds
+	 * the lock (that chunk plans its own successor); the check repeats under the lock, so two requests plan one event. It
+	 * only plans, the chunk itself runs through WP-Cron as usual.
+	 *
+	 * @since 1.0.7
+	 *
+	 * @param ScanState|null $scanState State persistence, the default store when null.
+	 * @return array<int, string> Scan kinds planned again.
+	 */
+	public static function resumeLostChunks( ?ScanState $scanState = null ): array {
+		$scanState = $scanState ?? new ScanState();
+		$resumed   = array();
+		foreach ( self::CHUNK_HOOKS as $kind => $event ) {
+			if ( $scanState->loadState( $kind ) === null ) {
+				continue;
+			}
+
+			$lock = self::acquireLock( $scanState, $kind );
+			if ( $lock === false ) {
+				continue;
+			}
+			try {
+				/** Read again under the lock: the chunk that held it may have finished the scan or planned its successor. */
+				$hook = Runtime::host()->hookName( $event );
+				$args = array( (string) ( $scanState->loadState( $kind )['scan_id'] ?? '' ) );
+				if ( $args[0] !== '' && ! wp_next_scheduled( $hook, $args ) ) {
+					wp_schedule_single_event( time() + 60, $hook, $args );
+					$resumed[] = $kind;
+				}
+			} finally {
+				self::releaseLock( $lock );
+			}
+		}
+
+		return $resumed;
 	}
 
 	/**
@@ -830,8 +870,15 @@ class ScanController {
 		if ( empty( $pendingFlagged ) || $this->whitelistManager === null ) {
 			$state['checksum_slugs_pending'] = array();
 			$skipped                         = array_flip( (array) $state['checksum_slugs_skipped'] );
+			$awaiting                        = array();
 			foreach ( $suspicious as $index => $file ) {
-				if ( is_array( $file ) && isset( $skipped[ $this->slugKeyForPath( (string) ( $file['file'] ?? '' ) ) ] ) ) {
+				$slugKey = is_array( $file ) ? $this->slugKeyForPath( (string) ( $file['file'] ?? '' ) ) : '';
+				/** A fresh wordpress.org release whose set is not published yet: its files wait like those of a skipped slug. */
+				$waits = ! isset( $skipped[ $slugKey ] ) && is_array( $file ) && ! self::hasStrongClassMatch( $file ) && $this->awaitsChecksums( $slugKey, $awaiting );
+				if ( $waits && ! in_array( $slugKey, $state['checksum_slugs_skipped'], true ) ) {
+					$state['checksum_slugs_skipped'][] = $slugKey;
+				}
+				if ( $waits || isset( $skipped[ $slugKey ] ) ) {
 					$state['suspicious_files'][ $index ]['verify_status'] = ScanStatusEvaluator::VERIFY_UNVERIFIED;
 					$state['suspicious_files'][ $index ]['verify_reason'] = 'checksums_pending';
 				}
@@ -875,6 +922,21 @@ class ScanController {
 		}
 
 		return $state;
+	}
+
+	/**
+	 * Whether a plugin is a fresh wordpress.org release still without its checksum set; asked once per slug and scan.
+	 *
+	 * @param string              $slugKey  Slug key.
+	 * @param array<string, bool> $answers  Answers so far, by slug key.
+	 * @return bool
+	 */
+	private function awaitsChecksums( string $slugKey, array &$answers ): bool {
+		if ( ! isset( $answers[ $slugKey ] ) ) {
+			$answers[ $slugKey ] = $this->whitelistManager !== null && method_exists( $this->whitelistManager, 'checksums_pending_for' ) && $this->whitelistManager->checksums_pending_for( $slugKey );
+		}
+
+		return $answers[ $slugKey ];
 	}
 
 	/**

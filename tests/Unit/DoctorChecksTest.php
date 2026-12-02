@@ -81,6 +81,63 @@ final class DoctorChecksTest extends CliTestCase {
 	}
 
 	/**
+	 * The last scan row names the packages whose checksums the last file scan still waits for, without changing its status.
+	 *
+	 * @return void
+	 */
+	public function test_last_scan_names_packages_waiting_for_checksums(): void {
+		$engine = new class() {
+
+			/**
+			 * A file result of today with one package waiting for its checksums.
+			 *
+			 * @return array<string, mixed>
+			 */
+			public function get_last_scan_results(): array {
+				return array(
+					'timestamp'    => gmdate( 'Y-m-d H:i:s' ),
+					'status'       => 'warning',
+					'verification' => array( 'checksums_pending' => 1 ),
+				);
+			}
+		};
+
+		$row = array_column( Doctor::checks( new ScanController( $engine, null ), 'wp my-scanner' ), null, 'id' )['last_scan'];
+
+		self::assertSame( 'ok', $row['status'] );
+		self::assertSame( 'Last scan 0 days ago, status warning; 1 package still waits for its checksums', $row['detail'] );
+	}
+
+	/**
+	 * Open low findings alone keep the row ok and only show their number; medium and above warn, critical fails.
+	 *
+	 * @return void
+	 */
+	public function test_only_medium_and_above_turn_the_row(): void {
+		$findings = array();
+		$add      = static function ( string $severity ) use ( &$findings ): void {
+			$findings[] = array(
+				'fingerprint'   => 'file:' . md5( $severity ),
+				'kind'          => FindingsLedger::KIND_FILE,
+				'severity'      => $severity,
+				'identifier'    => 'wp-content/plugins/x/' . $severity . '.php',
+				'verify_status' => 'unknown',
+			);
+			( new FindingsLedger() )->reconcile( $findings, FindingsLedger::KIND_FILE );
+		};
+
+		$add( 'low' );
+		$row = $this->openFindings();
+		self::assertSame( array( 'ok', '1 open finding, 0 critical', '-' ), array( $row['status'], $row['detail'], $row['next'] ) );
+
+		$add( 'medium' );
+		self::assertSame( 'warn', $this->openFindings()['status'] );
+
+		$add( 'critical' );
+		self::assertSame( 'fail', $this->openFindings()['status'] );
+	}
+
+	/**
 	 * The messages go through gettext with plurals, so a status page shows them in the language of the site; one finding
 	 * reads in the singular in English too.
 	 *
@@ -419,6 +476,55 @@ final class DoctorChecksTest extends CliTestCase {
 			);
 			self::assertSame( $status, $row['status'], 'chunk due ' . ( HOUR_IN_SECONDS + $offset ) . ' s ago' );
 		}
+	}
+
+	/**
+	 * A running scan whose next chunk event got lost (the cron option was overwritten) or that made no progress for more
+	 * than 30 minutes warns with its chunk hook and the time since its last progress. A scan with its next chunk planned
+	 * and recent progress, and a lost event within the first minutes, stay ok.
+	 *
+	 * @return void
+	 */
+	public function test_cron_warns_about_a_scan_without_next_chunk_or_progress(): void {
+		$future = static fn( int $now ): array => array(
+			'test_scan'    => $now + DAY_IN_SECONDS,
+			'test_db_scan' => $now + DAY_IN_SECONDS,
+		);
+		$event  = static fn( string $scan ): array => array(
+			md5( serialize( array( $scan ) ) ) => array(
+				'schedule' => false,
+				'args'     => array( $scan ),
+			),
+		);
+		$state  = static function ( string $file, string $scan, int $age ): void {
+			( new \ReportedIP\Scanner\Engine\Storage\ResultStore() )->write(
+				$file,
+				array(
+					'kind'       => 'db',
+					'scan_id'    => $scan,
+					'phase'      => 'users',
+					'updated_at' => time() - $age,
+				)
+			);
+		};
+		$none   = static fn( int $now ): array => array();
+
+		$state( 'db-scan-state.json', 'db_scan_1', 3 * HOUR_IN_SECONDS );
+		$row = $this->cronAt( $future, $none );
+		self::assertSame( array( 'warn', 'Overdue: test_db_scan_chunk (3 hours)' ), array( $row['status'], $row['detail'] ), 'lost event' );
+
+		$state( 'db-scan-state.json', 'db_scan_1', 2 * MINUTE_IN_SECONDS );
+		self::assertSame( 'ok', $this->cronAt( $future, $none )['status'], 'lost event, last progress two minutes ago' );
+
+		$state( 'db-scan-state.json', 'db_scan_1', 40 * MINUTE_IN_SECONDS );
+		$row = $this->cronAt( $future, static fn( int $now ): array => array( $now + 60 => array( 'test_db_scan_chunk' => $event( 'db_scan_1' ) ) ) );
+		self::assertSame( 'warn', $row['status'], 'event planned, no progress for 40 minutes' );
+
+		$state( 'db-scan-state.json', 'db_scan_1', MINUTE_IN_SECONDS );
+		self::assertSame( 'ok', $this->cronAt( $future, static fn( int $now ): array => array( $now + 60 => array( 'test_db_scan_chunk' => $event( 'db_scan_1' ) ) ) )['status'], 'running' );
+
+		$state( 'db-scan-state.json', 'db_scan_1', 10 * MINUTE_IN_SECONDS );
+		self::assertSame( 'warn', $this->cronAt( $future, static fn( int $now ): array => array( $now + 60 => array( 'test_db_scan_chunk' => $event( 'db_scan_other' ) ) ) )['status'], 'an event of another scan is no successor' );
 	}
 
 	/**

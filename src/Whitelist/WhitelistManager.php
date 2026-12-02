@@ -45,6 +45,18 @@ class WhitelistManager {
 	public const MAX_REASON_LENGTH = 200;
 
 	/**
+	 * How long a "no checksum set" answer holds before the set is asked again. wordpress.org publishes the set of a new
+	 * release some hours after it, so a whole day kept the files of an update day without their set.
+	 */
+	private const NO_SET_MARKER_TTL = 2 * HOUR_IN_SECONDS;
+
+	/**
+	 * How long after an update a wordpress.org plugin without the set of its release waits for it (checksums_pending).
+	 */
+	private const PENDING_RELEASE_WINDOW = 2 * DAY_IN_SECONDS;
+
+
+	/**
 	 * @var array Loaded whitelist entries
 	 */
 	private $whitelist = array();
@@ -461,9 +473,9 @@ class WhitelistManager {
 	}
 
 	/**
-	 * The checksum set of one plugin or theme release from the cache or its source: within a day after a "no set" answer
-	 * nothing is asked, an expired cache file (a week) is fetched again, and without fetching the slug is queued for the
-	 * verifying phase.
+	 * The checksum set of one plugin or theme release from the cache or its source: within NO_SET_MARKER_TTL after a "no
+	 * set" answer nothing is asked, an expired cache file (a week) is fetched again, and without fetching the slug is queued
+	 * for the verifying phase.
 	 *
 	 * @param string $kind    'plugin' | 'theme'.
 	 * @param string $slug    Folder name.
@@ -477,7 +489,7 @@ class WhitelistManager {
 		$fail_file  = $cache_base . '.fail';
 
 		if ( file_exists( $fail_file ) ) {
-			if ( time() - filemtime( $fail_file ) < DAY_IN_SECONDS ) {
+			if ( time() - filemtime( $fail_file ) < self::NO_SET_MARKER_TTL ) {
 				return false;
 			}
 			@unlink( $fail_file );
@@ -510,12 +522,12 @@ class WhitelistManager {
 
 	/**
 	 * Asks the provider for the checksums of a theme release and caches them in the format of a plugin set. "none" writes
-	 * the day marker; an outage or a failing provider leaves the files unverified and caches nothing.
+	 * the "no set" marker; an outage or a failing provider leaves the files unverified and caches nothing.
 	 *
 	 * @param string $slug       Theme folder.
 	 * @param string $version    Theme version.
 	 * @param string $cache_file Path of the cache file.
-	 * @param string $fail_file  Path of the day marker.
+	 * @param string $fail_file  Path of the "no set" marker.
 	 * @return array<string, mixed>|false
 	 */
 	private function download_theme_checksums( string $slug, string $version, string $cache_file, string $fail_file ) {
@@ -900,7 +912,7 @@ class WhitelistManager {
 	 * Whether wordpress.org answered that it has no checksums, as opposed to an outage. 404 is such an answer. A 403 counts
 	 * only when a name holds characters wordpress.org cannot route (outside A-Z, a-z, 0-9, dot, underscore, hyphen); for a
 	 * plain name it is a block on the way (firewall, rate limit), so the files stay unverified instead of being cleared for
-	 * a day.
+	 * two hours.
 	 *
 	 * @param int    $code     HTTP status, 0 for a transport error.
 	 * @param string ...$names Slug and version of the request.
@@ -1041,6 +1053,8 @@ class WhitelistManager {
 			if ( isset( $json_data['files'] ) && is_array( $json_data['files'] ) ) {
 				$checksums = $json_data['files'];
 
+				/** A set for any version ends the wait of the plugin (see checksums_pending_for()). */
+				@unlink( $this->no_set_since_file( (string) $slug ) );
 				$saved = self::write_atomically( $cache_file, (string) wp_json_encode( $checksums ) );
 				if ( $saved !== false ) {
 					\ReportedIP\Scanner\Engine\Runtime::host()->log( "Malware Scanner: Downloaded and cached checksums for {$slug} v{$version} (" . count( $checksums ) . ' files)' );
@@ -1052,6 +1066,11 @@ class WhitelistManager {
 			}
 		} elseif ( self::refused_for_good( (int) $code, (string) $slug, (string) $version ) ) {
 			@file_put_contents( $fail_file, time() );
+			$since_file = $this->no_set_since_file( (string) $slug );
+			$since      = (int) @file_get_contents( $since_file );
+			if ( $since <= 0 || $since > time() ) {
+				@file_put_contents( $since_file, time() );
+			}
 			\ReportedIP\Scanner\Engine\Runtime::host()->log( "Malware Scanner: Checksums not available for {$slug} v{$version} - HTTP {$code}" );
 		} else {
 			$this->checksum_outages[ 'plugin:' . $slug ] = true;
@@ -1118,7 +1137,7 @@ class WhitelistManager {
 
 		$this->ensure_checksums_directory();
 
-		/** A known "no set" within a day asks nothing; a cache written meanwhile (a parallel request) is used. */
+		/** A known "no set" within two hours asks nothing; a cache written meanwhile (a parallel request) is used. */
 		$checksums = $this->package_set( $kind, (string) $slug, (string) $version, true );
 
 		if ( is_array( $checksums ) && ! empty( $checksums ) ) {
@@ -1131,6 +1150,64 @@ class WhitelistManager {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Whether a flagged plugin waits for the checksum set of its release: wordpress.org answered that it has none yet (the
+	 * marker of the installed version is fresh) and its first such answer for this plugin, of any version since the last set
+	 * it delivered, came within PENDING_RELEASE_WINDOW; WordPress lists the plugin as one of wordpress.org (update data, id w.org/plugins/<slug>) with
+	 * a version not older than the installed one; the main file is not dated in the future (5 minutes of clock and file
+	 * system rounding allowed). A premium plugin, a version wordpress.org does not know (a forged header), an older install
+	 * and an outage (checksums_unavailable) return false.
+	 *
+	 * @since 1.0.7
+	 *
+	 * @param string $slug_key 'plugin:<slug>'; any other key returns false.
+	 * @return bool
+	 */
+	public function checksums_pending_for( string $slug_key ): bool {
+		if ( 0 !== strpos( $slug_key, 'plugin:' ) || isset( $this->checksum_outages[ $slug_key ] ) ) {
+			return false;
+		}
+		$slug    = substr( $slug_key, 7 );
+		$version = $this->resolve_installed_version( 'plugin', $slug );
+		$marker  = null === $version ? '' : $this->package_cache_base( 'plugin', $slug, $version ) . '.fail';
+		if ( '' === $marker || ! file_exists( $marker ) || time() - (int) filemtime( $marker ) >= self::NO_SET_MARKER_TTL ) {
+			return false;
+		}
+		$since = (int) @file_get_contents( $this->no_set_since_file( $slug ) );
+		if ( $since <= 0 || $since > time() || time() - $since >= self::PENDING_RELEASE_WINDOW ) {
+			return false;
+		}
+
+		$updates = get_site_transient( 'update_plugins' );
+		foreach ( array( 'response', 'no_update' ) as $list ) {
+			foreach ( is_object( $updates ) && is_array( $updates->$list ?? null ) ? $updates->$list : array() as $file => $item ) {
+				$item = (array) $item;
+				if ( dirname( (string) $file ) !== $slug || 'w.org/plugins/' . $slug !== ( $item['id'] ?? '' ) ) {
+					continue;
+				}
+				$wporg = (string) ( $item['new_version'] ?? '' );
+				$main  = WP_PLUGIN_DIR . '/' . $file;
+
+				return '' !== $wporg && version_compare( (string) $version, $wporg, '<=' ) && is_file( $main ) && (int) filemtime( $main ) <= time() + 5 * MINUTE_IN_SECONDS;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * File with the time of the first "no set" answer of a plugin, kept per slug across versions and expired markers until a
+	 * set of any version arrives.
+	 *
+	 * @param string $slug Plugin folder.
+	 * @return string
+	 */
+	private function no_set_since_file( string $slug ): string {
+		$name = rawurlencode( $slug );
+
+		return $this->checksums_dir . 'plugins/' . ( strlen( $name ) > 200 ? md5( $name ) : $name ) . '.since';
 	}
 
 	/**
@@ -1443,7 +1520,7 @@ class WhitelistManager {
 				'version'  => $version,
 				'modified' => array(),
 				'added'    => array(),
-				'reason'   => '' !== $reason || $unreachable || 'theme' !== $kind ? $reason : 'not_listed',
+				'reason'   => 'plugin' === $kind && $this->checksums_pending_for( $key ) ? 'checksums_pending' : ( '' !== $reason || $unreachable || 'theme' !== $kind ? $reason : 'not_listed' ),
 			);
 		}
 
@@ -1619,7 +1696,7 @@ class WhitelistManager {
 	}
 
 	/**
-	 * Removes the cached theme checksum sets and day markers. A host calls it when the right to its theme provider ends.
+	 * Removes the cached theme checksum sets and "no set" markers. A host calls it when the right to its theme provider ends.
 	 */
 	public function clear_theme_checksums_cache() {
 		$themes_dir = $this->checksums_dir . 'themes/';

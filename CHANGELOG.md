@@ -1,5 +1,19 @@
 # Changelog
 
+## [1.0.7] - 2026-12-02
+
+### Added
+- `ScanController::resumeLostChunks()` plans the next chunk of a running file or database scan again when its WP-Cron event got lost (a plugin that rewrites the cron option drops single events). It only plans, once per scan: a scan whose event exists and a scan whose chunk holds the lock are skipped, the check repeats under the lock. A host calls it on admin and cron requests.
+- `WhitelistManager::checksums_pending_for()`: a wordpress.org plugin (update data `w.org/plugins/<slug>`, its listed version not older than the installed one) whose release got its first "no set" answer within two days waits for the set. The window counts from that first answer per plugin, kept across versions and expired markers in `checksums/plugins/<slug>.since` until wordpress.org delivers a set for any version, not from file times; a version wordpress.org does not know and a main file dated in the future never wait. Its flagged files get `verify_reason` `checksums_pending` and `verify_status` `unverified` like the files of a package skipped by the per-scan cap, and the package counts in `verification.checksums_pending`; signatures and heuristics run as before, a hit of the categories `backdoor` and `shell`, a feed hash and `scan_aborted` are untouched. `checksums verify` shows such a plugin as `no_checksums` with reason `checksums_pending`, the doctor row `last_scan` names the waiting packages.
+
+### Changed
+- `php_backdoor_passthru` matches the function only: `fpassthru()`, methods (`->passthru(`, `::passthru(`), variables and longer names no longer hit. A feed entry with the same ID still replaces the bundled pattern.
+- A single high signature of the category `obfuscation` with no further hit in the file is capped at medium (Rule 2b): string building with `chr()` or array lookups alone matched PDF libraries and regex code. Only in a package without a checksum set or in a file its set lists; a file dropped into a package with a set, critical obfuscation, the categories `backdoor` and `shell`, every signature with `backdoor` or `shell` in its ID, feed hashes and every file with a second hit keep their severity.
+- A "no checksum set" answer (404) is kept for two hours instead of a day, plugins and themes alike, so the set of a new release is fetched on the same day.
+- Doctor `open_findings`: open findings that are all `low` keep the row `ok` with their number; medium and high warn, critical fails as before.
+- Doctor `cron`: a running scan without a planned next chunk for more than five minutes, or without progress for more than 30 minutes, counts as overdue with its chunk hook and the time since its last progress.
+- An option finding is approved by its option name (`option_<name>_<pattern>`), so the approval survives a transient written again under a new `option_id`. This is a deliberate trade-off: the approval also survives deleting the option and creating it again with other content under the same name. Keys by `option_id` move to the name once, on the first load of the database whitelist (flag option `db_whitelist_option_names`); a key whose option is gone is dropped. Later loads ask the database nothing, so an option named only with digits is never mistaken for an old key.
+
 ## [1.0.6] - 2026-12-01
 
 ### Added

@@ -230,6 +230,9 @@ final class ScanControllerTest extends TestCase {
 			/** @var array<string, bool> Slug keys whose fetch went unanswered. */
 			public $outages = array();
 
+			/** @var array<string, bool> Slug keys of a fresh wordpress.org release still without its checksum set. */
+			public $awaiting = array();
+
 			/** @var array<int, string>|null Relative paths wordpress.org could vouch for; null for every path. */
 			public $known = null;
 
@@ -274,6 +277,13 @@ final class ScanControllerTest extends TestCase {
 			 */
 			public function has_checksum_outage( string $slugKey ): bool {
 				return isset( $this->outages[ $slugKey ] );
+			}
+
+			/**
+			 * Whether the release of a slug waits for its checksum set.
+			 */
+			public function checksums_pending_for( string $slugKey ): bool {
+				return isset( $this->awaiting[ $slugKey ] );
 			}
 
 			/**
@@ -744,6 +754,43 @@ final class ScanControllerTest extends TestCase {
 	}
 
 	/**
+	 * A running scan whose next chunk event got lost gets it planned again, once: not while the event exists, not while a
+	 * chunk holds the lock, not without a running scan.
+	 *
+	 * @return void
+	 */
+	public function test_a_lost_chunk_event_is_planned_again_once(): void {
+		$planned = array();
+		Functions\when( 'wp_schedule_single_event' )->alias(
+			static function ( int $time, string $hook, array $args ) use ( &$planned ): bool {
+				$planned[] = array( $hook, $args );
+				return true;
+			}
+		);
+		Functions\when( 'wp_next_scheduled' )->alias(
+			static function ( string $hook, array $args = array() ) use ( &$planned ) {
+				return in_array( array( $hook, $args ), $planned, true ) ? time() + 60 : false;
+			}
+		);
+
+		$scanState = $this->scanState();
+		self::assertSame( array(), ScanController::resumeLostChunks( $scanState ), 'no running scan' );
+
+		$scanState->saveState( ScanState::KIND_DB, $scanState->createDbState( 'db_scan_lost', 'cron', array() ) );
+
+		$lock = fopen( $scanState->lockFilePath( ScanState::KIND_DB ), 'c' );
+		self::assertIsResource( $lock );
+		flock( $lock, LOCK_EX );
+		self::assertSame( array(), ScanController::resumeLostChunks( $scanState ), 'a chunk holds the lock' );
+		flock( $lock, LOCK_UN );
+		fclose( $lock );
+
+		self::assertSame( array( ScanState::KIND_DB ), ScanController::resumeLostChunks( $scanState ) );
+		self::assertSame( array(), ScanController::resumeLostChunks( $scanState ), 'planned already' );
+		self::assertSame( array( array( 'test_db_scan_chunk', array( 'db_scan_lost' ) ) ), $planned );
+	}
+
+	/**
 	 * Chunk refuses a foreign scan id.
 	 *
 	 * @return void
@@ -1171,6 +1218,61 @@ final class ScanControllerTest extends TestCase {
 		$cloud = $run( new FakeVerifier() );
 		self::assertSame( 'critical', strtok( $cloud['wp-includes/known.php'], ' ' ), 'the cloud verifier caps nothing' );
 		self::assertSame( 'critical', strtok( $cloud['wp-content/plugins/akismet/known.php'], ' ' ) );
+	}
+
+	/**
+	 * A fresh wordpress.org release without its checksum set yet: its files wait for the set (checksums_pending,
+	 * unverified, so no confirmed finding and no alarm) and the result counts the package as pending. A shell or backdoor
+	 * signature and a feed hash in it, and the files of other plugins, stay as they are.
+	 *
+	 * @return void
+	 */
+	public function test_a_fresh_release_without_its_set_waits_for_checksums(): void {
+		Functions\when( 'wp_schedule_single_event' )->justReturn( true );
+
+		$scanState           = $this->scanState();
+		$whitelist           = $this->countingWhitelistManager();
+		$whitelist->awaiting = array( 'plugin:fresh' => true );
+		$engine              = $this->fakeEngine();
+		$controller          = new ScanController( $engine, $this->fakeDbScanner(), $whitelist, $scanState );
+
+		$state                           = $scanState->createFileState( 'scan_fresh', 'cron', array() );
+		$state['phase']                  = 'verifying';
+		$state['checksum_slugs_pending'] = array( 'plugin:fresh', 'plugin:other' );
+		foreach ( array(
+			'wp-content/plugins/fresh/cache.php' => array( 'php_backdoor_passthru', 'shell', 'high' ),
+			'wp-content/plugins/fresh/regex.php' => array( 'php_obfuscate_array_access_concat', 'obfuscation', 'high' ),
+			'wp-content/plugins/fresh/feed.php'  => array( 'feed_confirmed_malware', '', 'critical' ),
+			'wp-content/plugins/other/x.php'     => array( 'php_obfuscate_chr_concat', 'obfuscation', 'high' ),
+		) as $path => list( $type, $category, $severity ) ) {
+			$state['suspicious_files'][] = array(
+				'file'    => $path,
+				'hash'    => md5( $path ),
+				'matches' => array(
+					array(
+						'type'     => $type,
+						'severity' => $severity,
+						'category' => $category,
+					),
+				),
+			);
+		}
+		$scanState->saveState( ScanState::KIND_FILE, $state );
+		$controller->runChunk( ScanState::KIND_FILE, 'scan_fresh' );
+
+		self::assertSame(
+			array(
+				'wp-content/plugins/fresh/cache.php' => 'unknown -',
+				'wp-content/plugins/fresh/regex.php' => 'unverified checksums_pending',
+				'wp-content/plugins/fresh/feed.php'  => 'unknown -',
+				'wp-content/plugins/other/x.php'     => 'unknown -',
+			),
+			array_map(
+				static fn( array $file ): string => ( $file['verify_status'] ?? '-' ) . ' ' . ( $file['verify_reason'] ?? '-' ),
+				array_column( $engine->persisted['suspicious_files'], null, 'file' )
+			)
+		);
+		self::assertSame( 1, $engine->persisted['verification']['checksums_pending'] );
 	}
 
 	/**

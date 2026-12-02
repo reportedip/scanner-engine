@@ -48,6 +48,7 @@ final class WhitelistChecksumsTest extends TestCase {
 
 		Functions\when( 'wp_normalize_path' )->alias( static fn( string $path ): string => str_replace( '\\', '/', $path ) );
 		Functions\when( 'get_locale' )->justReturn( 'en_US' );
+		Functions\when( 'get_site_transient' )->justReturn( false );
 		Functions\when( 'get_theme_root' )->justReturn( WP_CONTENT_DIR . '/themes' );
 		Functions\when( 'wp_get_themes' )->justReturn( array() );
 		Functions\when( 'wp_mkdir_p' )->alias( static fn( string $dir ): bool => is_dir( $dir ) || mkdir( $dir, 0777, true ) );
@@ -159,6 +160,116 @@ final class WhitelistChecksumsTest extends TestCase {
 		self::assertSame( 'no_checksums', ( new WhitelistManager() )->verify_package( 'plugin', 'odd slug+x' )['status'] );
 		self::assertSame( array( 'https://downloads.wordpress.org/plugin-checksums/odd%20slug%2Bx/1.0%20beta%2F..%2F..%2Fx.json' ), $urls );
 		self::assertFileExists( WP_CONTENT_DIR . '/scanner-test-storage/checksums/plugins/odd%20slug%2Bx-1.0%20beta%2F..%2F..%2Fx.fail' );
+	}
+
+	/**
+	 * A wordpress.org plugin whose release got its first "no set" answer within two days waits for the set; a premium
+	 * plugin, a release older than the version wordpress.org lists, a main file dated in the future, a first answer older
+	 * than two days and an outage do not. The "no set" marker holds two hours, then the set is asked again; a new marker
+	 * does not restart the window: the time of the first answer is kept per plugin, across versions, until wordpress.org delivers
+	 * a set for any version.
+	 *
+	 * @return void
+	 */
+	public function test_fresh_wporg_release_without_set_waits_for_checksums(): void {
+		$plugins = array(
+			'fresh-plugin/fresh.php'   => array( '2.0', 'w.org/plugins/fresh-plugin', '2.0' ),
+			'old-plugin/old.php'       => array( '2.0', 'w.org/plugins/old-plugin', '2.0' ),
+			'premium-plugin/p.php'     => array( '2.0', 'premium-plugin/p.php', '2.0' ),
+			'forged-plugin/forged.php' => array( '9.9.9', 'w.org/plugins/forged-plugin', '2.0' ),
+			'future-plugin/future.php' => array( '2.0', 'w.org/plugins/future-plugin', '2.0' ),
+		);
+		$markers = WP_CONTENT_DIR . '/scanner-test-storage/checksums/plugins/';
+		foreach ( array_keys( $plugins ) as $file ) {
+			@mkdir( WP_PLUGIN_DIR . '/' . dirname( $file ), 0777, true );
+			file_put_contents( WP_PLUGIN_DIR . '/' . $file, '<?php' );
+		}
+		touch( WP_PLUGIN_DIR . '/future-plugin/future.php', time() + DAY_IN_SECONDS );
+
+		$code     = 404;
+		$requests = 0;
+		Functions\when( 'get_plugins' )->justReturn( array_map( static fn( array $p ): array => array( 'Version' => $p[0] ), $plugins ) );
+		$no_update = array();
+		foreach ( $plugins as $file => list( , $id, $wporg ) ) {
+			$no_update[ $file ] = (object) array(
+				'id'          => $id,
+				'new_version' => $wporg,
+			);
+		}
+		Functions\when( 'get_site_transient' )->justReturn( (object) array( 'response' => array(), 'no_update' => $no_update ) );
+		Functions\when( 'wp_remote_get' )->alias(
+			static function () use ( &$requests ): array {
+				++$requests;
+				return array();
+			}
+		);
+		Functions\when( 'is_wp_error' )->justReturn( false );
+		Functions\when( 'wp_remote_retrieve_response_code' )->alias(
+			static function () use ( &$code ): int {
+				return $code;
+			}
+		);
+
+		$manager = new WhitelistManager();
+		foreach ( array_keys( $plugins ) as $file ) {
+			self::assertFalse( $manager->fetch_checksums_for_slug( 'plugin', dirname( $file ) ) );
+		}
+		file_put_contents( $markers . 'old-plugin.since', (string) ( time() - 3 * DAY_IN_SECONDS ) );
+
+		self::assertTrue( $manager->checksums_pending_for( 'plugin:fresh-plugin' ) );
+		self::assertFalse( $manager->checksums_pending_for( 'plugin:old-plugin' ), 'first answer three days ago' );
+		self::assertFalse( $manager->checksums_pending_for( 'plugin:premium-plugin' ), 'not from wordpress.org' );
+		self::assertFalse( $manager->checksums_pending_for( 'plugin:forged-plugin' ), 'newer than the version wordpress.org lists' );
+		self::assertFalse( $manager->checksums_pending_for( 'plugin:future-plugin' ), 'main file dated in the future' );
+		self::assertFalse( $manager->checksums_pending_for( 'theme:fresh-plugin' ) );
+		self::assertSame( array( 'no_checksums', 'checksums_pending' ), array_values( array_intersect_key( $manager->verify_package( 'plugin', 'fresh-plugin' ), array_flip( array( 'status', 'reason' ) ) ) ) );
+		self::assertSame( '', $manager->verify_package( 'plugin', 'premium-plugin' )['reason'] );
+
+		$requests = 0;
+		$manager  = new WhitelistManager();
+		$manager->fetch_checksums_for_slug( 'plugin', 'fresh-plugin' );
+		self::assertSame( 0, $requests, 'the marker holds' );
+		self::assertTrue( $manager->checksums_pending_for( 'plugin:fresh-plugin' ), 'also from the marker' );
+
+		$first = time() - DAY_IN_SECONDS - HOUR_IN_SECONDS;
+		file_put_contents( $markers . 'fresh-plugin.since', (string) $first );
+		touch( $markers . 'fresh-plugin-2.0.fail', time() - 2 * HOUR_IN_SECONDS - 60 );
+		$scan = new WhitelistManager();
+		$scan->set_checksum_fetching( false );
+		$scan->has_checksums_for_path( WP_PLUGIN_DIR . '/fresh-plugin/fresh.php' );
+		self::assertSame( (string) $first, file_get_contents( $markers . 'fresh-plugin.since' ), 'a scan chunk after the marker expired keeps the first answer' );
+		$manager = new WhitelistManager();
+		$manager->fetch_checksums_for_slug( 'plugin', 'fresh-plugin' );
+		self::assertSame( 1, $requests, 'asked again after two hours' );
+		self::assertSame( (string) $first, file_get_contents( $markers . 'fresh-plugin.since' ), 'the new answer keeps the first one' );
+		self::assertTrue( $manager->checksums_pending_for( 'plugin:fresh-plugin' ) );
+
+		$plugins['fresh-plugin/fresh.php'] = array( '2.0.1', 'w.org/plugins/fresh-plugin', '2.0.1' );
+		Functions\when( 'get_plugins' )->justReturn( array_map( static fn( array $p ): array => array( 'Version' => $p[0] ), $plugins ) );
+		$no_update['fresh-plugin/fresh.php']->new_version = '2.0.1';
+		file_put_contents( $markers . 'fresh-plugin.since', (string) ( time() - 2 * DAY_IN_SECONDS - 60 ) );
+		$manager = new WhitelistManager();
+		$manager->fetch_checksums_for_slug( 'plugin', 'fresh-plugin' );
+		self::assertFileExists( $markers . 'fresh-plugin-2.0.1.fail' );
+		self::assertFalse( $manager->checksums_pending_for( 'plugin:fresh-plugin' ), 'a new version starts no new window' );
+
+		touch( $markers . 'fresh-plugin-2.0.1.fail', time() - 2 * HOUR_IN_SECONDS - 60 );
+		$code    = 503;
+		$manager = new WhitelistManager();
+		$manager->fetch_checksums_for_slug( 'plugin', 'fresh-plugin' );
+		self::assertFalse( $manager->checksums_pending_for( 'plugin:fresh-plugin' ), 'an outage is checksums_unavailable' );
+
+		Functions\when( 'wp_remote_retrieve_body' )->justReturn( '{"files":{"fresh.php":{"md5":"x"}}}' );
+		@unlink( $markers . 'fresh-plugin-2.0.1.fail' );
+		$code    = 200;
+		$manager = new WhitelistManager();
+		self::assertTrue( $manager->fetch_checksums_for_slug( 'plugin', 'fresh-plugin' ) );
+		self::assertFileDoesNotExist( $markers . 'fresh-plugin.since', 'a set for any version ends the window' );
+
+		foreach ( array_keys( $plugins ) as $file ) {
+			@unlink( WP_PLUGIN_DIR . '/' . $file );
+			@rmdir( WP_PLUGIN_DIR . '/' . dirname( $file ) );
+		}
 	}
 
 	/**

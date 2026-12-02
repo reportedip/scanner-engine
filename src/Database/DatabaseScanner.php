@@ -949,7 +949,11 @@ class DatabaseScanner {
 	 * @return array<string, mixed>|null Finding, or null (whitelisted, known plugin or verified by the central service).
 	 */
 	public function inspect_option_row( $option, $pattern_key, $pattern_data ) {
-		$finding_key = 'option_' . $option->option_id . '_' . $pattern_key;
+		/**
+		 * Keyed by the option name: a transient written again gets a new option_id and keeps its approval. Keys by option_id
+		 * (before 1.0.7) are moved to the name once, when DbWhitelistManager first loads.
+		 */
+		$finding_key = 'option_' . $option->option_name . '_' . $pattern_key;
 
 		if (
 			$this->whitelist_manager->is_whitelisted( $finding_key ) ||

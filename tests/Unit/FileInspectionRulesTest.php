@@ -638,6 +638,48 @@ echo 1;
 	}
 
 	/**
+	 * Rule 2b: a single high obfuscation signature without any further hit in the file is capped at medium, in a package
+	 * without a checksum set or in a file its set lists. A second signature hit, a heuristic next to it (Rule 3), a critical
+	 * obfuscation signature, a shell or backdoor signature (by category or id), a feed hash and a file the set of its
+	 * package does not list keep their severity.
+	 *
+	 * @return void
+	 */
+	public function test_lone_obfuscation_signature_is_capped_to_medium(): void {
+		$signature = static fn( string $id, string $pattern, string $category, string $severity ): array => array(
+			'id'          => $id,
+			'pattern'     => $pattern,
+			'severity'    => $severity,
+			'description' => 'x',
+			'category'    => $category,
+		);
+		$concat    = $signature( 'sig_concat', 'concat_marker', 'obfuscation', 'high' );
+		$cases     = array(
+			'lone high obfuscation'          => array( array( $concat ), "concat_marker(1);\n", false, array( 'sig_concat' => 'medium' ) ),
+			'lone critical obfuscation'      => array( array( $signature( 'sig_eval', 'concat_marker', 'obfuscation', 'critical' ) ), "concat_marker(1);\n", false, array( 'sig_eval' => 'critical' ) ),
+			'lone shell signature'           => array( array( $signature( 'sig_shell', 'concat_marker', 'shell', 'high' ) ), "concat_marker(1);\n", false, array( 'sig_shell' => 'high' ) ),
+			'lone backdoor signature'        => array( array( $signature( 'sig_door', 'concat_marker', 'backdoor', 'high' ) ), "concat_marker(1);\n", false, array( 'sig_door' => 'high' ) ),
+			'second strong signature'        => array( array( $concat, $signature( 'sig_door', 'door_marker', 'backdoor', 'high' ) ), "concat_marker(1);\ndoor_marker(2);\n", false, array( 'sig_concat' => 'high', 'sig_door' => 'high' ) ),
+			'second obfuscation signature'   => array( array( $concat, $signature( 'sig_chr', 'chr_marker', 'obfuscation', 'high' ) ), "concat_marker(1);\nchr_marker(2);\n", false, array( 'sig_concat' => 'high', 'sig_chr' => 'high' ) ),
+			'heuristic next to it (Rule 3)'  => array( array( $concat ), "concat_marker(1);\n" . str_repeat( 'A', 6000 ) . "\n", false, array( 'sig_concat' => 'critical', 'long_line_obfuscation' => 'high' ) ),
+			'feed hash next to it'           => array( array( $concat ), "concat_marker(1);\n", true, array( 'feed_confirmed_malware' => 'critical', 'sig_concat' => 'high' ) ),
+			'backdoor in the id'             => array( array( $signature( 'php_backdoor_base64_decode_concat', 'concat_marker', 'obfuscation', 'high' ) ), "concat_marker(1);\n", false, array( 'php_backdoor_base64_decode_concat' => 'high' ) ),
+			'shell in the id'                => array( array( $signature( 'php_shell_concat', 'concat_marker', 'obfuscation', 'high' ) ), "concat_marker(1);\n", false, array( 'php_shell_concat' => 'high' ) ),
+			'file the set does not list'     => array( array( $concat ), "concat_marker(1);\n", false, array( 'sig_concat' => 'high' ), array( 'has_checksums' => true, 'known_path' => false ) ),
+			'file the set lists'             => array( array( $concat ), "concat_marker(1);\n", false, array( 'sig_concat' => 'medium' ), array( 'has_checksums' => true, 'known_path' => true ) ),
+		);
+		foreach ( $cases as $name => $case ) {
+			list( $signatures, $code, $feed, $expected ) = $case;
+			$engine = new ScannerEngine(
+				$this->fakeSignatureDb( $signatures ),
+				$this->fakeWhitelistManager( array_merge( array( 'known_malware' => $feed ), $case[4] ?? array() ) )
+			);
+			$result = $engine->scan_single_file( $this->createFile( 'obf-' . md5( $name ) . '.php', "<?php\n\$x = 0;\n" . $code ), array( 'sensitivity' => 'standard' ) );
+			self::assertSame( $expected, array_column( $result['matches'], 'severity', 'type' ), $name );
+		}
+	}
+
+	/**
 	 * Signature hit without slug checksums keeps severity.
 	 *
 	 * @return void

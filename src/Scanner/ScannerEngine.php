@@ -277,6 +277,8 @@ class ScannerEngine {
 	 * 2. Obfuscation heuristic matches (long_line_obfuscation,
 	 *    binary_string) without a signature match => cap at 'low', also in combination with the uploads location.
 	 *    Heuristics do not confirm each other.
+	 * 2b. A single high signature of the category obfuscation (no backdoor or shell in its id) and no further match in the
+	 *    file => cap at 'medium', unless the checksum set of its package does not list the path.
 	 * 3. Signature match plus at least one further independent category
 	 *    (obfuscation, uploads location) => every match severity one level up (low->medium->high->critical, critical
 	 *    stays). Pure heuristic combinations no longer escalate.
@@ -343,6 +345,22 @@ class ScannerEngine {
 		}
 
 		if (
+			count( $matches ) === 1
+			&& ( $matches[0]['category'] ?? '' ) === 'obfuscation'
+			&& ( $matches[0]['severity'] ?? '' ) === 'high'
+			&& preg_match( '/backdoor|shell/i', (string) ( $matches[0]['type'] ?? '' ) ) !== 1
+			&& $this->is_original_or_unlisted_package_file( $file_path )
+		) {
+			/**
+			 * Rule 2b: a single high obfuscation signature (string building with chr() or array lookups) with no further hit in
+			 * the file is no proof on its own; PDF libraries and regex code look the same. Cap at 'medium'. Critical obfuscation
+			 * (eval in the pattern), shell and backdoor signatures (by category or by an id that names them), feed hashes and a
+			 * file the checksum set of its package does not list (dropped into the folder) are untouched.
+			 */
+			return $this->cap_match_severities( $matches, 'medium' );
+		}
+
+		if (
 			isset( $categories['signature'] )
 			&& count( $categories ) === 1
 			&& ! $hash_verification['verified']
@@ -362,6 +380,20 @@ class ScannerEngine {
 		}
 
 		return $matches;
+	}
+
+	/**
+	 * Whether Rule 2b may cap a file: its package has no checksum set at hand, or the set lists exactly this path.
+	 *
+	 * @param string $file_path Absolute file path.
+	 * @return bool
+	 */
+	private function is_original_or_unlisted_package_file( $file_path ) {
+		if ( ! $this->whitelist_manager || ! method_exists( $this->whitelist_manager, 'has_checksums_for_path' ) || ! $this->whitelist_manager->has_checksums_for_path( $file_path ) ) {
+			return true;
+		}
+
+		return method_exists( $this->whitelist_manager, 'is_known_package_path' ) && $this->whitelist_manager->is_known_package_path( $file_path );
 	}
 
 	/**

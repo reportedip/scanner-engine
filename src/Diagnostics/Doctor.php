@@ -37,6 +37,17 @@ final class Doctor {
 	private const OVERDUE_AFTER = HOUR_IN_SECONDS;
 
 	/**
+	 * A running scan without progress for longer hangs, even with its next chunk planned.
+	 */
+	private const STALLED_AFTER = 30 * MINUTE_IN_SECONDS;
+
+	/**
+	 * A running scan without a planned next chunk hangs after this much time since its last progress; the window covers
+	 * the moment between WP-Cron taking the event and the chunk planning its successor.
+	 */
+	private const LOST_CHUNK_AFTER = 5 * MINUTE_IN_SECONDS;
+
+	/**
 	 * Probe for the reachability of wp.org.
 	 */
 	public const WPORG_PROBE = 'https://api.wordpress.org/core/version-check/1.7/';
@@ -64,7 +75,7 @@ final class Doctor {
 			self::storage(),
 			self::wporg(),
 			self::themes( $controller ),
-			self::cron( $commandPrefix ),
+			self::cron( $commandPrefix, $controller->getScanState() ),
 			self::lastScan( $controller, $commandPrefix ),
 			self::verifier( $controller ),
 			self::openFindings( $commandPrefix ),
@@ -186,10 +197,14 @@ final class Doctor {
 	 * the weekly overview, the feed sync of a host that plans one, the next chunk of a running scan) is due for more than
 	 * OVERDUE_AFTER. The advice follows DISABLE_WP_CRON: without WP-Cron only the system cron job runs the events.
 	 *
-	 * @param string $commandPrefix Command prefix.
+	 * A running scan whose next chunk is not planned (the event got lost) or that made no progress for STALLED_AFTER counts
+	 * as overdue too, with the time since its last progress.
+	 *
+	 * @param string    $commandPrefix Command prefix.
+	 * @param ScanState $scanState     States of the running scans.
 	 * @return array{id: string, status: string, detail: string, next: string}
 	 */
-	private static function cron( string $commandPrefix ): array {
+	private static function cron( string $commandPrefix, ScanState $scanState ): array {
 		$planned = array();
 		$missing = array();
 		$overdue = array();
@@ -227,6 +242,17 @@ final class Doctor {
 			}
 			if ( $due !== array() && min( $due ) < time() - self::OVERDUE_AFTER ) {
 				$overdue[] = $hook . ' (' . human_time_diff( min( $due ), time() ) . ')';
+				continue;
+			}
+
+			$state = $scanState->loadState( $event === 'scan_chunk' ? ScanState::KIND_FILE : ScanState::KIND_DB );
+			if ( $state === null ) {
+				continue;
+			}
+			$updated = (int) ( $state['updated_at'] ?? 0 );
+			$age     = time() - $updated;
+			if ( $age > self::STALLED_AFTER || ( $age > self::LOST_CHUNK_AFTER && ! self::chunkPlanned( $cron, $hook, (string) $state['scan_id'] ) ) ) {
+				$overdue[] = $hook . ' (' . human_time_diff( $updated, time() ) . ')';
 			}
 		}
 
@@ -252,18 +278,42 @@ final class Doctor {
 	}
 
 	/**
-	 * Age of the newest stored result of both scan kinds.
+	 * Whether the cron array holds the chunk event of this scan.
+	 *
+	 * @param mixed  $cron   Cron array.
+	 * @param string $hook   Chunk hook.
+	 * @param string $scanId Scan ID, the argument of the event.
+	 * @return bool
+	 */
+	private static function chunkPlanned( $cron, string $hook, string $scanId ): bool {
+		foreach ( is_array( $cron ) ? $cron : array() as $hooks ) {
+			foreach ( is_array( $hooks ) && is_array( $hooks[ $hook ] ?? null ) ? $hooks[ $hook ] : array() as $event ) {
+				if ( ( $event['args'] ?? null ) === array( $scanId ) ) {
+					return true;
+				}
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Age of the newest stored result of both scan kinds, and the packages the last file scan still waits for checksums of.
 	 *
 	 * @param ScanController $controller    Controller.
 	 * @param string         $commandPrefix Command prefix.
 	 * @return array{id: string, status: string, detail: string, next: string}
 	 */
 	private static function lastScan( ScanController $controller, string $commandPrefix ): array {
-		$newest = 0;
-		$status = '';
+		$newest  = 0;
+		$status  = '';
+		$pending = 0;
 		foreach ( array( ScanState::KIND_FILE, ScanState::KIND_DB ) as $kind ) {
 			$result = $controller->getStoredResult( $kind );
-			$time   = LocalTime::toTimestamp( (string) ( $result['timestamp'] ?? '' ) );
+			if ( $kind === ScanState::KIND_FILE ) {
+				$pending = (int) ( $result['verification']['checksums_pending'] ?? 0 );
+			}
+			$time = LocalTime::toTimestamp( (string) ( $result['timestamp'] ?? '' ) );
 			if ( $time > $newest ) {
 				$newest = $time;
 				$status = (string) ( $result['status'] ?? '' );
@@ -278,6 +328,10 @@ final class Doctor {
 		$days = (int) floor( ( time() - $newest ) / DAY_IN_SECONDS );
 		/* translators: 1: age of the last scan in days, 2: result status of the scan, for example clean */
 		$detail = sprintf( _n( 'Last scan %1$d day ago, status %2$s', 'Last scan %1$d days ago, status %2$s', $days, 'reportedip-malware-scanner' ), $days, $status );
+		if ( $pending > 0 ) {
+			/* translators: %d: number of packages (plugins, themes) whose checksums the last file scan did not get yet */
+			$detail .= '; ' . sprintf( _n( '%d package still waits for its checksums', '%d packages still wait for their checksums', $pending, 'reportedip-malware-scanner' ), $pending );
+		}
 
 		if ( $days > self::FAIL_AFTER_DAYS ) {
 			return self::row( 'last_scan', 'fail', $detail, $run );
@@ -344,7 +398,7 @@ final class Doctor {
 	}
 
 	/**
-	 * Open entries of the findings ledger.
+	 * Open entries of the findings ledger: low entries alone stay ok, medium and high warn, critical fails.
 	 *
 	 * @param string $commandPrefix Command prefix.
 	 * @return array{id: string, status: string, detail: string, next: string}
@@ -362,12 +416,16 @@ final class Doctor {
 			return self::row( 'open_findings', 'ok', __( 'No open findings', 'reportedip-malware-scanner' ) );
 		}
 
+		/** Only explicit low entries are hints; a missing or unknown severity still warns. */
+		$low    = count( array_filter( $open, static fn( array $entry ): bool => ( $entry['severity'] ?? '' ) === 'low' ) );
+		$status = $critical > 0 ? 'fail' : ( $low === count( $open ) ? 'ok' : 'warn' );
+
 		return self::row(
 			'open_findings',
-			$critical > 0 ? 'fail' : 'warn',
+			$status,
 			/* translators: 1: number of open findings, 2: number of critical ones among them */
 			sprintf( _n( '%1$d open finding, %2$d critical', '%1$d open findings, %2$d critical', count( $open ), 'reportedip-malware-scanner' ), count( $open ), $critical ),
-			self::command( $commandPrefix, 'findings list --status=open' )
+			'ok' === $status ? '-' : self::command( $commandPrefix, 'findings list --status=open' )
 		);
 	}
 
