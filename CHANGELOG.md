@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.11] - 2026-12-12
+
+### Fixed
+- The cron check of the database scan flags a hook only when its name or its arguments call `eval`, `base64_decode`, `system`, `exec` or `shell_exec` (the word followed by a parenthesis). Before, a plain substring match reported harmless hooks as critical, among them `mainwp_child_system_monitor_cron` of MainWP Child on every site it runs on.
+
 ## [1.0.10] - 2026-12-02
 
 ### Fixed

@@ -113,6 +113,29 @@ final class DatabaseScannerOwnPrefixTest extends TestCase {
 	}
 
 	/**
+	 * A pattern word inside a hook name or an argument is no call: only eval( and the like count.
+	 *
+	 * @return void
+	 */
+	public function test_pattern_words_without_a_call_are_not_flagged(): void {
+		$harmless   = array(
+			'hash' => array(
+				'schedule' => 'hourly',
+				'args'     => array( 'retrieval', 'execute_backup', 'system check' ),
+			),
+		);
+		$this->cron = array(
+			1700000000 => array(
+				'mainwp_child_system_monitor_cron' => $harmless,
+				'evaluate_reports'                 => $harmless,
+				'injected_worker'                  => $this->job(),
+			),
+		);
+
+		self::assertSame( array( 'injected_worker' ), $this->flaggedHooks() );
+	}
+
+	/**
 	 * A hook whose callback carries an own prefix counts as the host's own cron.
 	 *
 	 * @return void

@@ -1224,7 +1224,11 @@ class DatabaseScanner {
 				$hook_serialized = maybe_serialize( $details );
 
 				foreach ( $suspicious_patterns as $pattern ) {
-					if ( stripos( $hook, $pattern ) !== false || stripos( $hook_serialized, $pattern ) !== false ) {
+					/**
+					 * Only a call counts, never a substring: a plain stripos() flagged hooks such as
+					 * mainwp_child_system_monitor_cron as critical because their name contains "system".
+					 */
+					if ( 1 === preg_match( '/\b' . preg_quote( $pattern, '/' ) . '\s*\(/i', $hook . "\n" . $hook_serialized ) ) {
 						$finding_key = 'cron_' . md5( $hook . $timestamp );
 
 						if (
