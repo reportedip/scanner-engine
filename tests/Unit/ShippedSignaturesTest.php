@@ -28,7 +28,7 @@ final class ShippedSignaturesTest extends TestCase {
 	 *
 	 * Raise this value deliberately in the same commit that adds a signature, never to make a failing run pass.
 	 */
-	private const EXPECTED_SIGNATURE_COUNT = 76;
+	private const EXPECTED_SIGNATURE_COUNT = 78;
 
 	/**
 	 * Name prefix of every fixture directory this test creates inside the system temp directory.

@@ -45,7 +45,7 @@ return array (
     'id' => 'php_obfuscate_chr_concat',
     'severity' => 'high',
     'category' => 'obfuscation',
-    'p64' => 'Y2hyXHMqXChcZCtcKVxzKlwuXHMqY2hyXHMqXChcZCtcKVxzKlwuXHMqY2hyXHMqXChcZCtcKQ==',
+    'p64' => 'KD86Y2hyXHMqXChccypcZCtccypcKVxzKlwuXHMqKXsyfWNoclxzKlwoXHMqXGQrXHMqXCk=',
     'd64' => 'U3RyaW5nIG9iZnVzY2F0aW9uIHVzaW5nIGNocigpIGNvbmNhdGVuYXRpb24=',
   ),
   4 => 
@@ -157,7 +157,7 @@ return array (
     'id' => 'php_obfuscate_chr_underscore',
     'severity' => 'medium',
     'category' => 'obfuscation',
-    'p64' => 'Y2hyXHMqXChccypbJyJdP1xzKigoOTUpfCgwW1h4XTVbRmZdKSlccypbJyJdP1xzKlwp',
+    'p64' => 'Y2hyXHMqXChccypbJyJdP1xzKig/Ojk1fDB4NWYpXHMqWyciXT9ccypcKQ==',
     'd64' => 'Q2hyKCkgZW5jb2RpbmcgdW5kZXJzY29yZSBjaGFyYWN0ZXIgKDk1IG9yIDB4NWYpIC0gb2Z0ZW4gdXNlZCBpbiBmdW5jdGlvbiBuYW1lcw==',
   ),
   18 => 
@@ -271,5 +271,21 @@ return array (
     'severity' => 'high',
     'p64' => 'Xi57MTAwMDAsfQ==',
     'd64' => 'RXh0cmVtZWx5IGxvbmcgbGluZSAoPjEwMDAwIGNoYXJzKSBkZXRlY3RlZCAtIGhpZ2ggcmlzayBvYmZ1c2NhdGlvbg==',
+  ),
+  32 => 
+  array (
+    'id' => 'php_obfuscate_eval_escaped_string',
+    'severity' => 'critical',
+    'category' => 'obfuscation',
+    'p64' => 'XGIoPzpldmFsfGFzc2VydClccypcKFxzKig/OkBccyopPyIoPzpbXiJcXF0qK1xcKD86eFswLTlhLWZdezJ9fFswLTddezIsM30pKXs0fQ==',
+    'd64' => 'RXZhbCBvZiBhIHN0cmluZyB3cml0dGVuIGFzIGVzY2FwZSBzZXF1ZW5jZXM=',
+  ),
+  33 => 
+  array (
+    'id' => 'php_obfuscate_eval_dynamic_result',
+    'severity' => 'critical',
+    'category' => 'obfuscation',
+    'p64' => 'XGIoPzpldmFsfGFzc2VydClccypcKFxzKig/OkBccyopP1wkXHcrXHMqXCg=',
+    'd64' => 'RXZhbCBvZiB0aGUgcmVzdWx0IG9mIGEgZnVuY3Rpb24gd2hvc2UgbmFtZSBpcyBpbiBhIHZhcmlhYmxl',
   ),
 );

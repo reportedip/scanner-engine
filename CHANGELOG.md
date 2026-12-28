@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.0.12] - 2026-12-28
+
+### Fixed
+- Long lines (`long_line_obfuscation`, `long_line_obfuscation_high_risk`, `php_suspicious_long_line`) are a finding only with a sign of obfuscation in the line: a dangerous or dynamic call in code, text written as escapes, an opaque block in a file that can decode it, or no readable text at all in a file that runs text as code or decodes and stores something. Descriptions, option arrays, translations, markup, certificates and inline pictures are none. The three measure the same thing and no longer confirm each other.
+- Calls that old or administrative code uses as well are rated by what they run. `create_function()` and the `/e` modifier with a literal body that only computes (a list of allowed functions, not of forbidden ones) and `passthru()` with the fixed command of a build tool are left out at the standard sensitivity. Code or a command from own variables and `eval` inside a block are medium as long as no request data, option, session, decoder or remote source is nearby or behind the variable. Everything else keeps its severity.
+- `php_backdoor_preg_replace_e` reads the modifiers instead of any letter `e` behind a slash, so `'/<\/details>/'` is no finding any more; a pattern joined from several strings still is.
+- `php_obfuscate_chr_concat`, `php_obfuscate_chr_underscore`, `php_obfuscate_array_access_concat`, `php_obfuscate_infection_marker` and `php_backdoor_base64_decode_concat` leave out file heads of PDF and picture libraries, barcode tables, hex colors, regex groups, plain word comments, inline pictures, keys and signatures.
+- PHP files in uploads that cannot do anything (logs that end themselves, font metrics, icon maps, plain text), compatibility patches of Borlabs Cookie, demo pages of Avada and adapters of Redux are no `php_in_uploads` finding.
+- A `wp-config.php` inside a plugin or theme is no finding when it only sets constants (backup plugins ship such a template), and low when it is a page whose PHP only computes and prints; in uploads it is always high.
+- The administrator created by the installation of a new site is no `recent_admin` finding.
+- `binary_string` needs at least 16 bytes and four different ones; bit masks are none.
+
+### Added
+- Signatures `php_obfuscate_eval_escaped_string` and `php_obfuscate_eval_dynamic_result` (both critical): `eval` or `assert` of a string written as escape sequences, or of the result of a function whose name is in a variable. 78 basic signatures.
+
 ## [1.0.11] - 2026-12-12
 
 ### Fixed

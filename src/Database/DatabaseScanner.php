@@ -1099,6 +1099,27 @@ class DatabaseScanner {
 	}
 
 	/**
+	 * Whether an account is the one the installation of the site created: ID 1 and nobody registered before it. On a new
+	 * site that is the owner. An account an attacker adds later gets a higher ID, and one written into a free ID 1 is
+	 * younger than the other accounts.
+	 *
+	 * @param object $user Row of the users table.
+	 * @return bool
+	 */
+	private function is_founding_admin( $user ): bool {
+		if ( (int) $user->ID !== 1 ) {
+			return false;
+		}
+
+		$wpdb = $this->wpdb;
+		// phpcs:disable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- table name is a wpdb property, the value is bound through prepare(); a scan reads the live rows
+		$older = $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->users} WHERE ID <> 1 AND user_registered < %s", $user->user_registered ) );
+		// phpcs:enable WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching
+
+		return $older !== null && (int) $older === 0;
+	}
+
+	/**
 	 * Check for recent admin users
 	 *
 	 * Public so that the ScanController can run the users category as its own chunk.
@@ -1133,7 +1154,7 @@ class DatabaseScanner {
 			foreach ( $results as $user ) {
 				$finding_key = 'user_' . $user->ID;
 
-				if ( $this->whitelist_manager->is_whitelisted( $finding_key ) ) {
+				if ( $this->whitelist_manager->is_whitelisted( $finding_key ) || $this->is_founding_admin( $user ) ) {
 					continue;
 				}
 

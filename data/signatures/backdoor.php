@@ -37,7 +37,7 @@ return array (
     'id' => 'php_backdoor_preg_replace_e',
     'severity' => 'critical',
     'category' => 'backdoor',
-    'p64' => 'cHJlZ19yZXBsYWNlXHMqXChccypbIiddXC9bXlwvXSpcL1tpbXN4QURTVVhKdV0qZQ==',
+    'p64' => 'cHJlZ19yZXBsYWNlXHMqXChccyooPzonKD86XC9bXlxcXC8nXSorKD86XFwuW15cXFwvJ10qKykqK1wvfCNbXlxcIyddKisoPzpcXC5bXlxcIyddKispKisjfH5bXlxcfiddKisoPzpcXC5bXlxcfiddKispKit+KVthLXpdKmVbYS16XSonfCIoPzpcL1teXFxcLyJdKisoPzpcXC5bXlxcXC8iXSorKSorXC98I1teXFwjIl0qKyg/OlxcLlteXFwjIl0qKykqKyN8flteXFx+Il0qKyg/OlxcLlteXFx+Il0qKykqK34pKD86W2Etel0qZVthLXpdKiJ8W2ltc3h1YWRqXSplW2ltc3h1YWRqXSpbJHtdKXxbIiddKFtcLyN+XSlbXiInXG5dKlsiJ11ccypcLig/OlteLDsoKV18XChbXigpXSpcKSl7MSwyMDB9P1wuXHMqWyInXVteIidcLyN+XSpcMVtpbXN4dWFkal0qZVtpbXN4dWFkal0qWyInXSk=',
     'd64' => 'UHJlZ19yZXBsYWNlIHdpdGggL2UgbW9kaWZpZXIgKGRlcHJlY2F0ZWQgc2luY2UgUEhQIDUuNSwgY29kZSBleGVjdXRpb24p',
   ),
   3 => 

@@ -95,6 +95,7 @@ final class PassthruSignatureTest extends TestCase {
 			'static method'    => array( "Foo::passthru(\$data);" ),
 			'variable name'    => array( "\$passthru (\$x);" ),
 			'longer name'      => array( "my_passthru(\$x);" ),
+			'fixed command'    => array( "passthru('composer install', \$status);" ),
 		);
 	}
 

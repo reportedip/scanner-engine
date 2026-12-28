@@ -61,6 +61,48 @@ final class GeneratedUploadFileTest extends TestCase {
 	}
 
 	/**
+	 * Demo page of Avada with its fixed frame; anything else in the frame, or another callback, is no demo page.
+	 *
+	 * @return void
+	 */
+	public function test_avada_demo_pages(): void {
+		$path = self::UP . '/fusion-builder-avada-pages/launch.php';
+		$page = static fn( string $extra = '', string $callback = 'fusion_builder_add_launch_demo' ): string => "<?php\n\n\t\t// Exit if accessed directly\n\t\tif ( ! defined( 'ABSPATH' ) ) {\n\t\t\texit;\n\t\t}\n\n\t\tfunction fusion_builder_add_launch_demo( \$demos ) {\n\n\t\t\$demos['launch'] = array (\n  'pages' => \n  array (\n    array (\n      'content' => '[container width=\"calc(100% - 1px)\" text=\"It\\\\\\'s system( here\"]',\n      'n' => 1.5,\n" . $extra . "    ),\n  ),\n);\n\n\t\t\treturn \$demos;\n\t\t}\n\t\tadd_filter( 'fusion_builder_get_demo_pages', '" . $callback . "' );";
+
+		self::assertTrue( ScannerEngine::is_generated_upload_file( $path, $page() ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( self::UP . '/2026/launch.php', $page() ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, $page( '', 'phpinfo' ) ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, $page( "      'x' => phpinfo(),\n" ) ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, $page( "      'x' => 'phpinfo'(),\n" ) ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, $page( "      'x' => ('php'.'info')(),\n" ) ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, $page( "      'x' => \"{\$demos}\",\n" ) ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, $page() . "\n\$a();" ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, str_replace( '// Exit if accessed directly', "// Demo\rphpinfo();", $page() ) ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, str_replace( '// Exit if accessed directly', "// it's\nphpinfo();//'", $page() ) ) );
+	}
+
+	/**
+	 * Compatibility patch of Borlabs Cookie: the head that ends the file on a direct call, and nothing dangerous below.
+	 *
+	 * @return void
+	 */
+	public function test_borlabs_cookie_patches(): void {
+		$path = self::UP . '/borlabs-cookie/1/0a1b2c3d-1111-4222-8333-444455556666.php';
+		$head = "<?php\nif (defined('BORLABS_COOKIE_COMPATIBILITY_PATCH_' . strtoupper(basename(__FILE__))) !== true) {\n    error_log('Not allowed');\n    return null;\n}\n";
+
+		self::assertTrue( ScannerEngine::is_generated_upload_file( $path, $head . "add_filter('x', function (\$a) { return isset(\$_GET['edit']) ? '' : \$a; });" ) );
+		self::assertTrue( ScannerEngine::is_generated_upload_file( $path, str_replace( "'Not allowed'", "'Direct call of ' . __FILE__ . ' is not allowed.'", $head ) . "?>\n<?php\nclass Patch { public function init() { \$this->wp->addAction( 'wp_footer', function () {} ); } }\n?>" ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, $head . "sys" . "tem(\$_GET['c']);" ) );
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, "<?php\nadd_filter('x', 'y');" ) );
+		self::assertTrue( ScannerEngine::is_generated_upload_file( $path, $head . '$ok = $ok && unlink($fileManager->getStorageFolder()->getPath() . DIRECTORY_SEPARATOR . $file);' ) );
+		self::assertTrue( ScannerEngine::is_generated_upload_file( $path, $head . "\$r = preg_replace_callback('/<script([^>]*)>/Us', function (array \$m): string { return \$m[0]; }, \$c);\nob_start();\n\$q['autoplay'] = (int) (\$atts['autoplay']);\n\$i = array_values(array_unique(\$i));\n\$h = preg_replace_callback(\n '/(<div.+?(?=<\/div>)<\/div>){1}/i',\n [\$this, 'wrap'],\n \$h,\n);" ) );
+		foreach ( array( '(string) ($_COOKIE[\'a\'])($_COOKIE[\'b\']);', '($_COOKIE[\'a\'])($_COOKIE[\'b\']);', 'if(isset($_GET[\'a\'])) wp_set_auth_cookie(1);', 'array_map($f, [$this, \'items\']);', 'preg_replace_callback(\'/.+/\', $f, $c);', 'ob_start($f);', 'unlink($file);', "@\$_COOKIE['a'](\$_COOKIE['b']);", "include '/tmp/.x';", "copy(\$_GET['u'], __DIR__ . '/a.php');", '$a = `id`;' ) as $code ) {
+			self::assertFalse( ScannerEngine::is_generated_upload_file( $path, $head . $code ), $code );
+		}
+		self::assertFalse( ScannerEngine::is_generated_upload_file( $path, str_replace( "'Not allowed'", "@\$_GET['a'](\$_GET['b'])", $head ) ) );
+	}
+
+	/**
 	 * Shell in twig clothing is noticed.
 	 *
 	 * @return void

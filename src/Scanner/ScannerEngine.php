@@ -209,7 +209,7 @@ class ScannerEngine {
 			$matches = array_merge( $matches, $this->check_obfuscation( $content, $file_path ) );
 		}
 
-		if ( ! $generated && $this->is_php_in_uploads( $file_path ) ) {
+		if ( ! $generated && $this->is_php_in_uploads( $file_path ) && ! self::is_inert_file( $content ) ) {
 			$matches[] = array(
 				'type'        => 'php_in_uploads',
 				'severity'    => 'medium',
@@ -276,7 +276,8 @@ class ScannerEngine {
 	 *    keeps its severity.
 	 * 2. Obfuscation heuristic matches (long_line_obfuscation,
 	 *    binary_string) without a signature match => cap at 'low', also in combination with the uploads location.
-	 *    Heuristics do not confirm each other.
+	 *    Heuristics do not confirm each other. A signature that only measures the length of a line belongs to them and is
+	 *    capped at 'medium'.
 	 * 2b. A single high signature of the category obfuscation (no backdoor or shell in its id) and no further match in the
 	 *    file => cap at 'medium', unless the checksum set of its package does not list the path.
 	 * 3. Signature match plus at least one further independent category
@@ -303,7 +304,7 @@ class ScannerEngine {
 			}
 			if ( in_array( $type, self::LOCATION_MATCH_TYPES, true ) ) {
 				$categories['location'] = true;
-			} elseif ( in_array( $type, self::OBFUSCATION_MATCH_TYPES, true ) ) {
+			} elseif ( in_array( $type, self::OBFUSCATION_MATCH_TYPES, true ) || in_array( $type, self::LONG_LINE_SIGNATURES, true ) ) {
 				$categories['obfuscation'] = true;
 			} else {
 				$categories['signature'] = true;
@@ -337,6 +338,9 @@ class ScannerEngine {
 				$type = isset( $match['type'] ) ? $match['type'] : '';
 				if ( in_array( $type, self::OBFUSCATION_MATCH_TYPES, true ) ) {
 					$capped            = $this->cap_match_severities( array( $match ), 'low' );
+					$matches[ $index ] = $capped[0];
+				} elseif ( in_array( $type, self::LONG_LINE_SIGNATURES, true ) ) {
+					$capped            = $this->cap_match_severities( array( $match ), 'medium' );
 					$matches[ $index ] = $capped[0];
 				}
 			}
@@ -499,17 +503,52 @@ class ScannerEngine {
 			 * built (5 MB of a short pattern are a million hits and several hundred MB). The pattern whitelist loops over every
 			 * pattern, so it is asked only after a hit; hits are rare.
 			 */
-			$matched = null;
-			$offset  = 0;
-			for ( $tries = 0; $tries < self::SIGNATURE_CANDIDATES && @preg_match( $pattern, $content, $hit, PREG_OFFSET_CAPTURE, $offset ) === 1; ++$tries ) {
-				if ( $tries === 0 && $this->whitelist_manager && $this->whitelist_manager->is_feature_whitelisted( $file_path, $signature_id ) ) {
+			$matched  = null;
+			$weak     = null;
+			$severity = isset( $signature['severity'] ) ? $signature['severity'] : 'medium';
+			$lowered  = $severity;
+			$offset   = 0;
+			$quoted   = 0;
+			$harmless = 0;
+			while ( @preg_match( $pattern, $content, $hit, PREG_OFFSET_CAPTURE, $offset ) === 1 ) {
+				if ( $quoted + $harmless === 0 && $this->whitelist_manager && $this->whitelist_manager->is_feature_whitelisted( $file_path, $signature_id ) ) {
 					break;
 				}
-				if ( ! empty( $signature['raw'] ) || ! $this->is_match_in_safe_context( $content, $hit[0][1], $signature_id ) ) {
+				$at     = (int) $hit[0][1];
+				$length = strlen( $hit[0][0] );
+				if ( $this->is_benign_match( $signature_id, $hit[0][0], $content, $at ) ) {
+					$offset = $at + max( 1, $length );
+				} elseif ( empty( $signature['raw'] ) && $this->is_match_in_safe_context( $content, $at, $signature_id ) ) {
+					if ( ++$quoted >= self::SIGNATURE_CANDIDATES ) {
+						break;
+					}
+					$offset = $at + 1;
+					continue;
+				} else {
+					$reduced = $this->reduced_severity( $signature_id, $content, $at, $length );
+					if ( $reduced === null ) {
+						$matched = array( $hit[0] );
+						break;
+					}
+					if ( $weak === null || $reduced === 'medium' ) {
+						$weak    = array( $hit[0] );
+						$lowered = $reduced;
+					}
+					$offset = $at + 1;
+				}
+
+				/** A pile of harmless hits in front must not hide the one behind them. */
+				if ( ++$harmless >= self::HARMLESS_CANDIDATES ) {
 					$matched = array( $hit[0] );
 					break;
 				}
-				$offset = $hit[0][1] + 1;
+			}
+			if ( $matched === null && $weak !== null ) {
+				$severity = $lowered;
+				if ( $severity === 'low' && $sensitivity === 'standard' ) {
+					continue;
+				}
+				$matched = $weak;
 			}
 			if ( $matched !== null ) {
 				$line_number = $this->get_line_number( $content, $matched[0][1] );
@@ -541,7 +580,7 @@ class ScannerEngine {
 				$context   = $this->extract_context( $content, $line_number, 3 );
 				$matches[] = array(
 					'type'        => $signature_id,
-					'severity'    => isset( $signature['severity'] ) ? $signature['severity'] : 'medium',
+					'severity'    => $severity,
 					'category'    => isset( $signature['category'] ) ? (string) $signature['category'] : '',
 					'line'        => $line_number,
 					'context'     => $context,
@@ -554,9 +593,591 @@ class ScannerEngine {
 	}
 
 	/**
+	 * Signatures that only measure the length of a line. They say the same as the long line heuristic, so they need the
+	 * same proof and count as the same category.
+	 *
+	 * @var array<int, string>
+	 */
+	private const LONG_LINE_SIGNATURES = array( 'long_line_obfuscation_high_risk', 'php_suspicious_long_line' );
+
+	/**
+	 * Whether the text of a hit is harmless by itself: a long line without any sign of obfuscation, an inline picture, a
+	 * comment that is a plain word or number, or a short hex color and a list of regex groups joined in order.
+	 *
+	 * @param string $signature_id Signature ID.
+	 * @param string $hit          Matched text.
+	 * @param string $content      File content.
+	 * @param int    $offset       Byte offset of the hit.
+	 * @return bool
+	 */
+	private function is_benign_match( string $signature_id, string $hit, string $content, int $offset ): bool {
+		switch ( $signature_id ) {
+			case 'long_line_obfuscation_high_risk':
+			case 'php_suspicious_long_line':
+				return ! $this->shows_obfuscation( $hit, $content, $offset );
+			case 'php_backdoor_base64_decode_concat':
+				return $this->is_harmless_block( $content, $offset );
+			case 'php_obfuscate_chr_concat':
+				if ( self::is_picture_head( $content, $offset ) ) {
+					return true;
+				}
+
+				/** Codes that are no letters are a binary mark, unless something is laid over them with XOR. */
+				if ( preg_match( '/\G(?:chr\s*\(\s*\d+\s*\)[\s.]*)+/i', $content, $series, 0, $offset ) === 1 && ! self::spells_letters( $series[0] ) ) {
+					$variable = self::assigned_variable( $content, $offset );
+
+					return preg_match( '/\G\s*\)*\s*\^/', $content, $unused, 0, $offset + strlen( $series[0] ) ) !== 1
+						&& preg_match( '/\^\s*\(*\s*$/', substr( $content, max( 0, $offset - 20 ), min( 20, $offset ) ) ) !== 1
+						&& ( $variable === '' || ! $this->content_shows( '/' . preg_quote( $variable, '/' ) . '\s*\^|\^\s*' . preg_quote( $variable, '/' ) . '\b/', $content ) );
+				}
+
+				/** Three letters are a short word; they matter in a file that calls a function by a built name. */
+				return preg_match( '/\G\s*\.\s*chr\s*\(/i', $content, $unused, 0, $offset + strlen( $hit ) ) !== 1
+					&& ! $this->content_shows( self::INDIRECT_CALL, $content );
+			case 'php_obfuscate_chr_underscore':
+				if ( preg_match( '/\.\s*$/', substr( $content, max( 0, $offset - 20 ), min( 20, $offset ) ) ) === 1 || preg_match( '/\G\s*\./', $content, $unused, 0, $offset + strlen( $hit ) ) === 1 ) {
+					return false;
+				}
+				$variable = self::assigned_variable( $content, $offset );
+
+				return $variable === '' || ! $this->content_shows( '/\{' . preg_quote( $variable, '/' ) . '\}|\.\s*' . preg_quote( $variable, '/' ) . '\b|' . preg_quote( $variable, '/' ) . '\s*\./', $content );
+			case 'php_obfuscate_infection_marker':
+				return preg_match( '/\d/', $hit ) !== 1 || preg_match( '/[a-z]/i', $hit ) !== 1;
+			case 'php_obfuscate_array_access_concat':
+				preg_match_all( '/(\$\w+)\[(\d+)\]/', $hit, $parts );
+				if ( count( array_unique( $parts[1] ) ) !== 1 ) {
+					return false;
+				}
+				$first = (int) $parts[2][0];
+				$steps = array_map( static fn( string $index ): int => (int) $index - $first, $parts[2] );
+
+				/** Parts joined in order are regex groups, unless the result is called, decoded or kept in a property. */
+				$variable = self::assigned_variable( $content, $offset );
+				$before   = substr( $content, max( 0, $offset - 200 ), min( 200, $offset ) );
+				if ( preg_match( '/(?:->\w+|[\]}])\s*\.?=\s*$/', $before ) === 1 || preg_match( '/\b' . self::TEXT_RUNNERS . '\s*\([^;]*$/i', $before ) === 1
+					|| ( $variable !== '' && $this->content_shows( '/\b' . self::TEXT_RUNNERS . '\s*\([^;]{0,200}' . preg_quote( $variable, '/' ) . '\b/i', $content ) ) ) {
+					return false;
+				}
+				if ( preg_match( '/\G\$\w+\[\d+\]\s*\)\s*\(/', $content, $unused, 0, $offset + strlen( $hit ) ) === 1
+					|| ( $variable !== '' && $this->content_shows( '/' . preg_quote( $variable, '/' ) . '\s*\(|\b' . self::CALLBACK_CALLS . '\s*\([^;]{0,200}' . preg_quote( $variable, '/' ) . '\b/i', $content ) )
+					|| preg_match( '/\b' . self::CALLBACK_CALLS . '\s*\([^;]*$/i', substr( $content, max( 0, $offset - 200 ), min( 200, $offset ) ) ) === 1 ) {
+					return false;
+				}
+
+				return $steps === range( 0, count( $steps ) - 1 ) || $steps === array_slice( array( 0, 0, 1, 1, 2, 2 ), 0, count( $steps ) );
+			default:
+				return false;
+		}
+	}
+
+	/**
+	 * Whether a row of chr() calls writes the head of a PNG or GIF file and no word behind it.
+	 *
+	 * @param string $content File content.
+	 * @param int    $offset  Byte offset of a call in the row.
+	 * @return bool
+	 */
+	private static function is_picture_head( string $content, int $offset ): bool {
+		$start  = max( 0, $offset - self::EVIDENCE_WINDOW );
+		$before = preg_match( '/(?:chr\s*\(\s*\d+\s*\)\s*\.\s*)++$/i', substr( $content, $start, $offset - $start ), $row ) === 1 ? $row[0] : '';
+		if ( preg_match( '/\G(?:chr\s*\(\s*\d+\s*\)\s*\.?\s*)++/i', $content, $after, 0, $offset ) !== 1 ) {
+			return false;
+		}
+		preg_match_all( '/\(\s*(\d+)/', $before . $after[0], $codes );
+		if ( preg_grep( '/^0\d/', $codes[1] ) !== array() ) {
+			return false;
+		}
+		$text = implode( '', array_map( static fn( string $code ): string => chr( (int) $code % 256 ), $codes[1] ) );
+
+		return preg_match( '/^(?:\x89PNG|GIF(?:8[79]a)?)(?!.*[a-z_]{3})/is', $text ) === 1;
+	}
+
+	/**
+	 * Whether the literal of a base64_decode() call is a picture or plain binary data: keys, signatures, fonts.
+	 *
+	 * The whole literal is decoded, because a shell likes to hide behind the head of a picture. A picture that is printed
+	 * is harmless; everything else only in a file that neither unpacks, writes nor runs anything.
+	 *
+	 * @param string $content File content.
+	 * @param int    $offset  Byte offset of the call.
+	 * @return bool
+	 */
+	private function is_harmless_block( string $content, int $offset ): bool {
+		if ( preg_match( '/\Gbase64_decode\s*\(\s*(["\'])([A-Za-z0-9+\/=\s]++)\1\s*[,)]/i', $content, $block, 0, $offset ) !== 1 ) {
+			return false;
+		}
+		$data = (string) base64_decode( $block[2] );
+		if ( self::found( '/<\?(?:php|=|\s)|<script/i', $data ) || self::found( self::GENERATED_FILE_FORBIDDEN, $data ) ) {
+			return false;
+		}
+		$picture = preg_match( '/^(?:\x89PNG\r\n|GIF8|\xff\xd8\xff|RIFF|\x00\x00\x01\x00)/', $data ) === 1;
+		if ( $picture && preg_match( '/(?:\becho|\bprint|\bimagecreatefromstring\s*\()\s*[@\\\\]*$/i', substr( $content, max( 0, $offset - 40 ), min( 40, $offset ) ) ) === 1
+			&& preg_match( '/\G\s*\)*\s*(?:;|\?>)/', $content, $unused, 0, $offset + strlen( $block[0] ) ) === 1 ) {
+			return true;
+		}
+
+		/** A picture in a variable that is only measured, printed or put on a page. */
+		$variable = $picture ? self::assigned_variable( $content, $offset ) : '';
+		if ( $variable !== '' && ! self::found( '/\$\$|\$\{|\bcompact\s*\(|\$GLOBALS\b|\bget_defined_vars\b/', $content ) ) {
+			$name = preg_quote( $variable, '/' );
+			$uses = preg_match_all( '/(?:\b(?:strlen|sizeof|count|di[e]|exit|imagecreatefromstring)\s*\(\s*|\b(?:echo|print)\s+|->Image\s*\(\s*\'@\'\s*\.\s*)' . $name . '\s*[),;]/', $content );
+			if ( preg_match_all( '/' . $name . '\b/', $content ) === 1 + $uses ) {
+				return true;
+			}
+		}
+
+		return ( $picture || ( strncmp( $data, "\x7fELF", 4 ) !== 0 && preg_match_all( '/[^\x09\x0a\x0d\x20-\x7e]/', substr( $data, 0, 60 ) ) > 15 ) )
+			&& ! $this->content_shows( '/\b(eval|assert|create_function|call_user_func\w*|system|exec|shell_exec|passthru|popen|proc_open|gz\w+|bz\w+|zlib_decode|str_rot13|strrev|openssl_decrypt|file_put_contents|fwrite|fputs|copy|chmod|unserialize|ord|include|require)(_once)?\b/i', $content )
+			&& preg_match( '/^(?:PK\x03\x04|\x1f\x8b|BZh|\x78[\x01\x5e\x9c\xda]|7z\xbc\xaf|Rar!|MZ|\xfd7zXZ)/', $data ) !== 1
+			&& ! $this->content_shows( '/\b(put_contents|wp_upload_bits|unzip_file|ZipArchive|PharData|rename|activate_plugin)\b/i', $content )
+			&& ! $this->content_shows( '/\^|\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER|SESSION|ENV)\b|\bgetenv\s*\(/', $content )
+			&& ! $this->content_shows( self::INDIRECT_CALL, $content )
+			&& ! $this->content_shows( self::DYNAMIC_CALL, $content );
+	}
+
+	/**
+	 * Name of the variable an expression is assigned to, '' when it is not assigned directly.
+	 *
+	 * @param string $content File content.
+	 * @param int    $offset  Byte offset of the expression.
+	 * @return string
+	 */
+	private static function assigned_variable( string $content, int $offset ): string {
+		$before = substr( $content, max( 0, $offset - 80 ), min( 80, $offset ) );
+
+		return preg_match( '/(\$\w+)\s*\.?=\s*$/', $before, $name ) === 1 ? $name[1] : '';
+	}
+
+	/**
+	 * Whether a row of chr() calls has three printable characters in a line. chr() takes its argument modulo 256.
+	 *
+	 * @param string $series Calls joined with dots.
+	 * @return bool
+	 */
+	private static function spells_letters( string $series ): bool {
+		preg_match_all( '/\d+/', $series, $codes );
+		$row = 0;
+		foreach ( $codes[0] as $code ) {
+			$value = ( $code[0] === '0' ? (int) octdec( $code ) : (int) $code ) & 255;
+			$row   = $value >= 32 && $value <= 126 ? $row + 1 : 0;
+			if ( $row === 3 ) {
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/**
+	 * Whether a pattern occurs. An error of the regex engine counts as a hit: it must never make a file harmless.
+	 *
+	 * @param string $pattern Pattern.
+	 * @param string $text    Text.
+	 * @return bool
+	 */
+	private static function found( string $pattern, string $text ): bool {
+		return @preg_match( $pattern, $text ) !== 0;
+	}
+
+	/**
+	 * Answers of content_shows() for the file checked last.
+	 *
+	 * @var array{content: string, answers: array<string, bool>}|null
+	 */
+	private $shown = null;
+
+	/**
+	 * Same as found() for the whole file, asked once per file and pattern however many hits or lines need the answer.
+	 *
+	 * @param string $pattern Pattern.
+	 * @param string $content File content.
+	 * @return bool
+	 */
+	private function content_shows( string $pattern, string $content ): bool {
+		if ( $this->shown === null || $this->shown['content'] !== $content ) {
+			$this->shown = array(
+				'content' => $content,
+				'answers' => array(),
+			);
+		}
+
+		return $this->shown['answers'][ $pattern ] ??= self::found( $pattern, $content );
+	}
+
+	/**
+	 * Request data, a remote source, a decoder or a printable text written as escapes: what a backdoor feeds its call with.
+	 */
+	private const ATTACK_EVIDENCE = '/\$_(GET|POST|REQUEST|COOKIE|FILES)\b|\$_SERVER\s*\[\s*["\'](HTTP_|QUERY_STRING|REQUEST_URI)|\$\{\s*["\'$]|\$GLOBALS\s*\[|php:\/\/input|->get_param\s*\(|\b(getallheaders|apache_request_headers|filter_input|base64_decode|gzinflate|gzuncompress|gzdecode|str_rot13|hex2bin|strrev|convert_uudecode|curl_exec|fsockopen)\s*\(|file_get_contents\s*\(\s*["\']https?:|(\\\\x[2-7][0-9a-f]|\\\\[01][0-7]{2}){4}/i';
+
+	/**
+	 * Sources that mean an attack only next to eval: ordinary code uses them everywhere else.
+	 */
+	private const NEARBY_EVIDENCE = '/\$\$\w|\b(rawurldecode|urldecode|pack|openssl_decrypt|wp_remote_\w+|get_transient|getenv)\s*\(/i';
+
+	/**
+	 * Bytes before and after a hit that are searched for evidence.
+	 */
+	private const EVIDENCE_WINDOW = 400;
+
+	/**
+	 * A file up to this size is read as a whole: a small shell has no other purpose than its one call.
+	 */
+	private const SMALL_FILE_BYTES = 2048;
+
+	/**
+	 * Commands of build scripts that ship with a plugin.
+	 */
+	private const BUILD_COMMAND = 'composer(?: [\w:.=-]+)*|command -v [\w-]+|(?:\.\/)?vendor\/bin\/\w+(?: [\w:.=-]+)*';
+
+	/**
+	 * PHP functions that only compute something. All other PHP functions count as risky in is_harmless_code().
+	 *
+	 * @var array<int, string>
+	 */
+	private const COMPUTING_CALLS = array( 'strtolower', 'strtoupper', 'ucfirst', 'ucwords', 'lcfirst', 'trim', 'ltrim', 'rtrim', 'strlen', 'strcmp', 'strcasecmp', 'strncmp', 'strncasecmp', 'strnatcmp', 'strnatcasecmp', 'strpos', 'stripos', 'strstr', 'substr', 'str_replace', 'str_pad', 'sprintf', 'printf', 'number_format', 'intval', 'floatval', 'strval', 'is_string', 'is_array', 'is_numeric', 'is_null', 'is_int', 'is_object', 'count', 'sizeof', 'in_array', 'array_key_exists', 'array_merge', 'filemtime', 'filesize', 'basename', 'dirname', 'bin2hex', 'htmlspecialchars', 'htmlentities', 'nl2br', 'explode', 'implode', 'join', 'round', 'floor', 'ceil', 'abs', 'min', 'max', 'date', 'time', 'strtotime', 'md5', 'defined' );
+
+	/**
+	 * Whether a piece of PHP only computes: no request data, no include, no new object, no call by a built name, and no PHP
+	 * function outside COMPUTING_CALLS. A list of what is allowed, because a list of dangerous functions is never complete.
+	 *
+	 * @param string $code Code without an open tag.
+	 * @return bool
+	 */
+	private static function is_harmless_code( string $code ): bool {
+		if ( self::has_risky_code( $code )
+			|| self::found( '/\/\*|(?:\/\/|#)[^\n]*\n\s*\(|<\?|\$_[A-Z]|\$\{|\$\$|\bnew\b|\b(?:include|require|goto|declare)|["\'\\\\](?:assert|system|exec|passthru|shell_exec|popen|proc_open|eval)["\'\\\\]|\bwp_(?:set|clear)_|\bwp_remote_|\b(?:update|add|delete)_\w*(?:option|meta|transient)\s*\(|\bget_\w*(?:option|transient)\s*\(/i', $code ) ) {
+			return false;
+		}
+		preg_match_all( '/(->|::|\bfunction\s+)?\b([a-z_]\w*)\s*\(/i', $code, $calls, PREG_SET_ORDER );
+		foreach ( $calls as $call ) {
+			$name = strtolower( $call[2] );
+			if ( $call[1] === '' && ! in_array( $name, self::COMPUTING_CALLS, true ) && ! in_array( $name, array( 'if', 'elseif', 'while', 'for', 'foreach', 'switch', 'isset', 'empty', 'return', 'echo', 'print', 'array', 'list', 'and', 'or' ), true )
+				&& self::is_php_function( $name ) ) {
+				return false;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Whether a name belongs to PHP itself. The functions of plugins are scanned where they are written.
+	 *
+	 * @param string $name Name in lower case.
+	 * @return bool
+	 */
+	private static function is_php_function( string $name ): bool {
+		static $internal = null;
+		$internal      ??= array_flip( get_defined_functions()['internal'] );
+
+		return isset( $internal[ $name ] );
+	}
+
+	/**
+	 * Whether passthru() at an offset asks the program `file` for the type of an escaped path. Symfony keeps the command in a
+	 * property that only its constructor sets.
+	 *
+	 * @param string $content File content.
+	 * @param int    $offset  Byte offset of the call.
+	 * @return bool
+	 */
+	private static function is_mime_check( string $content, int $offset ): bool {
+		if ( preg_match( '/\Gpassthru\s*\(\s*sprintf\s*\(\s*(["\']file -b --mime %s(?: 2>\/dev\/null)?["\']|\$this->cmd)\s*,\s*escapeshellarg\s*\(/i', $content, $program, 0, $offset ) !== 1 ) {
+			return false;
+		}
+
+		return $program[1] !== '$this->cmd'
+			|| ( preg_match( '/__construct\s*\([^)]*\$cmd\s*=\s*\'file -b --mime %s(?: 2>\/dev\/null)?\'\s*\)/', $content ) === 1
+				&& preg_match_all( '/->cmd\s*=(?!=)/', $content ) === preg_match_all( '/->cmd\s*=\s*\$cmd\s*;/', $content )
+				&& ! self::found( self::ATTACK_EVIDENCE, $content ) );
+	}
+
+	/**
+	 * Whether passthru() at an offset runs the test suite with a configuration file whose name is written out in the file.
+	 *
+	 * @param string $content File content.
+	 * @param int    $offset  Byte offset of the call.
+	 * @return bool
+	 */
+	private function is_test_runner( string $content, int $offset ): bool {
+		if ( preg_match( '/\Gpassthru\s*\(\s*"\.\/vendor\/bin\/phpunit -c \{?(\$\w+)\}?"\s*[,)]/i', $content, $call, 0, $offset ) !== 1 ) {
+			return false;
+		}
+		$name = preg_quote( $call[1], '/' );
+
+		/** Every other mention of the variable is an assignment of a plain file name. */
+		return preg_match_all( '/' . $name . '\b/', $content ) === 1 + preg_match_all( '/^\s*' . $name . '\s*=\s*(["\'])[\w.\/-]+\1\s*;/m', $content )
+			&& ! self::found( '/\$\$|\bextract\s*\(|\bparse_str\s*\(|\$GLOBALS\b/', $content );
+	}
+
+	/**
+	 * Whether the name at an offset is a method, a declaration or the end of a longer name instead of a call of the function.
+	 *
+	 * @param string $content File content.
+	 * @param int    $offset  Byte offset of the name.
+	 * @return bool
+	 */
+	private static function is_name_only( string $content, int $offset ): bool {
+		return preg_match( '/(?:\w|->|::|\bfunction\s{1,5}&?)\z/', substr( $content, max( 0, $offset - 16 ), min( 16, $offset ) ) ) === 1;
+	}
+
+	/**
+	 * Severity of a hit that old or administrative code explains as well, null when the hit keeps its own.
+	 *
+	 * passthru() with a command of a build tool is a build script. create_function() and the /e modifier are gone since PHP
+	 * 8.0 and 7.0; code written out as a literal that only computes is old code, everything else keeps its severity. Code or
+	 * a command from own variables is medium. eval() inside a block needs a foreign source nearby or behind its variable.
+	 *
+	 * @param string $signature_id Signature ID.
+	 * @param string $content      File content.
+	 * @param int    $offset       Byte offset of the hit.
+	 * @param int    $length       Length of the hit.
+	 * @return string|null
+	 */
+	private function reduced_severity( string $signature_id, string $content, int $offset, int $length ): ?string {
+		$start  = max( 0, $offset - self::EVIDENCE_WINDOW );
+		$window = substr( $content, $start, $offset - $start + $length + self::EVIDENCE_WINDOW );
+		$small  = strlen( $content ) <= self::SMALL_FILE_BYTES;
+
+		switch ( $signature_id ) {
+			case 'php_backdoor_passthru':
+				if ( preg_match( '/\Gpassthru\s*\(\s*(["\'])(?:' . self::BUILD_COMMAND . ')\1\s*[,)]/i', $content, $unused, 0, $offset ) === 1
+					|| self::is_mime_check( $content, $offset )
+					|| $this->is_test_runner( $content, $offset )
+					|| self::is_name_only( $content, $offset ) ) {
+					return 'low';
+				}
+
+				/** A plain variable of the own code: the caller builds the command. Everything else keeps its severity. */
+				if ( $small || preg_match( '/\Gpassthru\s*\(\s*(\$\w+)\s*[,)]/i', $content, $variable, 0, $offset ) !== 1
+					|| self::found( self::ATTACK_EVIDENCE, $window ) || self::found( self::NEARBY_EVIDENCE, $window ) || $this->has_foreign_variable( $variable[1], $content ) ) {
+					return null;
+				}
+
+				return 'medium';
+
+			case 'php_backdoor_create_function':
+			case 'php_backdoor_create_function_empty':
+				if ( self::is_name_only( $content, $offset ) ) {
+					return 'low';
+				}
+
+				/** PHP runs the list of parameters as well, so it has to be a plain list. */
+				if ( preg_match( '/create_function\s*\(\s*(?:\'[\s&$\w,=]*+\'|"(?:\\\\\$|[\s&\w,=])*+")\s*,\s*(?:\'([^\'\\\\]*+(?:\\\\.[^\'\\\\]*+)*+)\'|"([^"$\\\\]*+)")\s*\)/is', $content, $code, PREG_OFFSET_CAPTURE, $offset ) === 1
+					&& $code[0][1] - $offset < 20 ) {
+					return self::is_harmless_code( stripslashes( $code[2][0] ?? $code[1][0] ) ) && ! self::found( '/\\\\(?:x[0-9a-f]|[0-7]{2})/i', $code[0][0] ) ? 'low' : null;
+				}
+
+				/** Code put together from variables: their origin decides. A small file or a foreign source keeps the severity. */
+				$end  = strpos( $content, ';', $offset );
+				$call = substr( $content, $offset, min( 600, ( $end === false ? strlen( $content ) : $end ) - $offset ) );
+				if ( $small || self::found( self::ATTACK_EVIDENCE, $window ) || self::found( self::NEARBY_EVIDENCE, $window )
+					|| self::has_risky_code( substr( $call, (int) strpos( $call, '(' ) ) ) || $this->has_foreign_variable( $call, $content ) ) {
+					return null;
+				}
+
+				return 'medium';
+
+			case 'php_backdoor_preg_replace_e':
+				if ( preg_match( '/\G\s*,\s*(?:\'([^\'\\\\]*+(?:\\\\.[^\'\\\\]*+)*+)\'|"([^"$\\\\]*+(?:(?:\\\\.|\$\d)[^"$\\\\]*+)*+)")\s*,/s', $content, $code, 0, $offset + $length ) !== 1 ) {
+					return null;
+				}
+
+				/** What the pattern matched runs as code unless it stands inside single quotes of the replacement. */
+				$code  = $code[2] ?? $code[1];
+				$plain = (string) preg_replace( '/\\\\*\'[^\']*\'/', "''", $code );
+
+				return ! self::found( '/\\\\|\$\d/', $plain ) && ! self::found( '/\\\\(?:x|0?[0-7]{2})/i', $code ) && self::is_harmless_code( $plain ) ? 'low' : null;
+
+			case 'php_obfuscate_eval_in_block':
+				if ( self::found( self::ATTACK_EVIDENCE, $window ) || self::found( self::NEARBY_EVIDENCE, $window ) ) {
+					return null;
+				}
+				if ( preg_match( '/\beval\s*\(\s*@?\s*(\$\w+)/i', $window, $variable ) === 1 && $this->has_foreign_variable( $variable[1], $content ) ) {
+					return null;
+				}
+
+				/** Test doubles of PHPUnit run a property of their own class; a small shell would show where it comes from. */
+				$own = preg_match( '/\beval\s*\(\s*\$this->\w+\s*\)/i', $window ) === 1 && ! $this->content_shows( self::ATTACK_EVIDENCE, $content );
+
+				return $small && ! $own ? null : 'medium';
+
+			default:
+				return null;
+		}
+	}
+
+	/**
+	 * Whether a variable of an expression gets its value from the request, the database, a file, the network or a decoder.
+	 *
+	 * @param string $expression Expression.
+	 * @param string $content    File content.
+	 * @return bool
+	 */
+	private function has_foreign_variable( string $expression, string $content ): bool {
+		if ( $this->foreign === null || $this->foreign['content'] !== $content ) {
+			$found         = @preg_match_all( self::FOREIGN_ASSIGNMENT, $content, $names );
+			$this->foreign = array(
+				'content' => $content,
+				'names'   => $found === false ? null : array_flip( $names[1] ),
+			);
+		}
+		if ( $this->foreign['names'] === null ) {
+			return true;
+		}
+		preg_match_all( '/\$\w+/', $expression, $variables );
+
+		return array_intersect_key( array_flip( $variables[0] ), $this->foreign['names'] ) !== array();
+	}
+
+	/**
+	 * Variables with a foreign value in the file checked last, null after an error of the regex engine.
+	 *
+	 * @var array{content: string, names: array<string, int>|null}|null
+	 */
+	private $foreign = null;
+
+	/**
+	 * Assignment of a value from the request, the session, the database, a file, the network or a decoder.
+	 */
+	private const FOREIGN_ASSIGNMENT = '/(\$\w+)(?=\s*(?:\[[^\]]{0,60}\]\s*)?\.?=(?![=>])[^;]{0,200}?(?:\$_(?:GET|POST|REQUEST|COOKIE|FILES|SERVER|SESSION|ENV)\b|\$GLOBALS\b|php:\/\/input|\bwp_remote_|->get_\w+\s*\(|\b(?:get_(?:site_)?(?:option|transient)|get_\w+_meta|get_query_var|filter_input|getallheaders|apache_request_headers|file_get_contents|file|curl_exec|fread|fgets|getenv|base64_decode|gz\w+|str_rot13|strrev|hex2bin|pack|chr|rawurldecode|urldecode|openssl_decrypt)\s*\())/i';
+
+	/**
+	 * Whether a long line shows more than its length: a dangerous or dynamic call, readable text written as escapes, or an
+	 * opaque block in a file that can decode it. Descriptions, arrays, tables, markup and font data show none of it.
+	 *
+	 * A call named inside a comment or a text is no call: the tokens of the file decide. Escapes count in strings, and a
+	 * string before a parenthesis counts when the string itself starts there.
+	 *
+	 * @param string $line    The long line.
+	 * @param string $content File content.
+	 * @param int    $start   Byte offset of the line in the content.
+	 * @return bool
+	 */
+	private function shows_obfuscation( string $line, string $content, int $start ): bool {
+		foreach ( array( self::GENERATED_FILE_FORBIDDEN, self::ATTACK_EVIDENCE, self::DYNAMIC_CALL ) as $pattern ) {
+			$at = 0;
+			for ( $tries = 0; true; $tries++ ) {
+				$result = @preg_match( $pattern, $line, $hit, PREG_OFFSET_CAPTURE, $at );
+				if ( $result === 0 ) {
+					break;
+				}
+				if ( $result === false ) {
+					return true;
+				}
+				$offset = $start + (int) $hit[0][1];
+				$first  = $hit[0][0][0];
+				if ( $tries >= self::SIGNATURE_CANDIDATES || $first === '\\' || ! $this->is_match_in_safe_context( $content, $offset, '' )
+					|| ( ( $first === '"' || $first === "'" ) && $offset > 0 && ! $this->is_match_in_safe_context( $content, $offset - 1, '' ) ) ) {
+					return true;
+				}
+				$at = (int) $hit[0][1] + 1;
+			}
+		}
+
+		/** Code pushed out of sight by spaces, and the names a packer of scripts leaves behind. */
+		if ( self::found( '/[ \t]{200}\S|_0x[0-9a-f]{4}/i', $line ) ) {
+			return true;
+		}
+
+		/** Certificates and inline pictures are long blocks everyone can read. */
+		$line = (string) preg_replace( '/\bLS0tLS1CRUdJTi[A-Za-z0-9+\/=]++|data:(?:image|font)\/[a-z0-9.+-]++[;,][^"\'()\s]++/', '', $line );
+
+		if ( self::found( '/\bunescape\s*\(\s*["\']%|\bdocument\.write\s*\(\s*(?:unescape|atob)|\bFunction\s*\(\s*(?:atob|unescape|decodeURIComponent)|\.src\s*=\s*(?:atob|unescape)|[\[\]()!+]{200}/i', $line )
+			|| ( self::found( '/\bfromCharCode\b/', $line ) && self::found( '/createElement\s*\(\s*["\']script|\beval\s*\(|\bdocument\.write\b/', $line ) ) ) {
+			return true;
+		}
+
+		/**
+		 * A payload can be cut into pieces of any size and be put together on another line. In a file that runs text as code,
+		 * or that decodes something and stores or includes it, a long line without readable text is therefore never harmless.
+		 */
+		if ( ! self::is_readable_text( $line )
+			&& ( $this->has_code( '/\b(?:eval|assert|create_function)\s*\(/i', $content )
+				|| ( $this->has_code( '/\b(?:base64_decode|gz(?:inflate|uncompress|decode)|str_rot13|hex2bin|convert_uudecode|openssl_decrypt|chr|hexdec|pack)\b/i', $content )
+					&& $this->has_code( '/\b(?:file_put_contents|put_contents|fwrite|fputs)\s*\(|\b(?:include|require)(?:_once)?\b\s*\(?\s*["\']?\$/i', $content ) ) ) ) {
+			return true;
+		}
+
+		/** A list of character codes is a table, unless the file turns it into text and calls something by name. */
+		if ( $this->content_shows( '/\b(?:chr|hexdec|pack)\b/i', $content ) && $this->content_shows( self::INDIRECT_CALL, $content )
+			&& self::found( '/(?<![\d,\s])\s*+(?:\d{1,3}[,\s]\s?){300}|(?<![0-9a-f,\s])\s*+(?:[0-9a-f]{2}[\s,]){300}/i', $line ) ) {
+			return true;
+		}
+
+		return self::found( '/[A-Za-z0-9+\/=%]{400}/', $line )
+			&& ( $this->content_shows( '/\b(eval|assert|create_function|call_user_func\w*|base64_decode|gz\w+|str_rot13|hex2bin|strrev|strtr|(raw)?urldecode|openssl_decrypt|convert_uudecode|pack|chr|ord)\s*\(/i', $content ) || $this->content_shows( self::DYNAMIC_CALL, $content ) );
+	}
+
+	/**
+	 * Whether a line is mostly words with spaces between them, markup or styles, as in descriptions and translations.
+	 *
+	 * @param string $line Line.
+	 * @return bool
+	 */
+	private static function is_readable_text( string $line ): bool {
+		$words = (int) preg_match_all( '/(?<![A-Za-z0-9+\/=])[A-Za-z][a-z]{1,14}(?![A-Za-z0-9+\/=])/', $line, $found );
+
+		return $words > 0 && strlen( implode( '', $found[0] ) ) * 3 > strlen( $line );
+	}
+
+	/**
+	 * Whether a pattern occurs outside comments and strings, asked once per file and pattern.
+	 *
+	 * @param string $pattern Pattern.
+	 * @param string $content File content.
+	 * @return bool
+	 */
+	private function has_code( string $pattern, string $content ): bool {
+		if ( ! $this->content_shows( $pattern, $content ) ) {
+			return false;
+		}
+		if ( ! isset( $this->shown['answers'][ 'code:' . $pattern ] ) ) {
+			$at     = 0;
+			$tries  = 0;
+			$answer = false;
+			while ( @preg_match( $pattern, $content, $hit, PREG_OFFSET_CAPTURE, $at ) === 1 ) {
+				if ( ++$tries > self::HARMLESS_CANDIDATES || ! $this->is_match_in_safe_context( $content, (int) $hit[0][1], '' ) ) {
+					$answer = true;
+					break;
+				}
+				$at = (int) $hit[0][1] + 1;
+			}
+			$this->shown['answers'][ 'code:' . $pattern ] = $answer;
+		}
+
+		return $this->shown['answers'][ 'code:' . $pattern ];
+	}
+
+	/**
+	 * Call of a function whose name is in a variable, an array element, a string or the result of an expression.
+	 */
+	private const DYNAMIC_CALL = '/\$[A-Za-z_]\w*+(?:\s*+[\[{][^\]}\n]{1,40}[\]}])*+\s*+\(|[)\]]\s*\(\s*[$"\']|["\'][A-Za-z_\\\\]\w{2,40}["\']\s*\(/';
+
+	/**
+	 * DYNAMIC_CALL or a function that takes the name of another one.
+	 */
+	private const INDIRECT_CALL = '/\$[A-Za-z_]\w*+(?:\s*+[\[{][^\]}\n]{1,40}[\]}])*+\s*+\(|\b' . self::CALLBACK_CALLS . '\s*\(|\bReflection(?:Function|Method)\b/i';
+
+	/**
+	 * Functions that run or decode the text they get.
+	 */
+	private const TEXT_RUNNERS = '(?:eval|assert|create_function|base64_decode|gz(?:inflate|uncompress|decode)|str_rot13|strrev|hex2bin|pack|openssl_decrypt|convert_uudecode|(?:raw)?urldecode)';
+
+	/**
+	 * Functions that run the function whose name they get.
+	 */
+	private const CALLBACK_CALLS = '(?:call_user_func(?:_array)?|forward_static_call(?:_array)?|array_(?:map|filter|walk(?:_recursive)?|reduce|u(?:diff|intersect)\w*|(?:diff|intersect)_u\w+)|u[ak]?sort|iterator_apply|register_(?:shutdown|tick)_function|set_(?:error|exception)_handler|preg_replace_callback(?:_array)?|ob_start)';
+
+	/**
 	 * Hits of one signature checked per file at most for a hit outside comments and strings.
 	 */
 	private const SIGNATURE_CANDIDATES = 25;
+
+	/**
+	 * Harmless hits of one signature skipped per file at most. Beyond that the signature counts with its full severity.
+	 */
+	private const HARMLESS_CANDIDATES = 200;
 
 	/**
 	 * Check if match is in a safe context (comment, string, etc.)
@@ -986,10 +1607,13 @@ class ScannerEngine {
 
 		$lines     = explode( "\n", $content );
 		$data_file = null;
+		$start     = 0;
 		foreach ( $lines as $line_num => $line ) {
 			$line_len = strlen( $line );
+			$offset   = $start;
+			$start   += $line_len + 1;
 			if ( $line_len > 2000 && ! $is_long_line_whitelisted ) {
-				if ( $this->is_benign_long_line( $line ) ) {
+				if ( ! $this->shows_obfuscation( $line, $content, $offset ) || $this->is_benign_long_line( $line ) ) {
 					continue;
 				}
 				$data_file ??= $this->is_literal_data_file( $content );
@@ -1036,13 +1660,13 @@ class ScannerEngine {
 	 *
 	 * The binary_string regex also hits UTF-8 continuation bytes through \x7f-\xff, so legitimate non-ASCII text would be a
 	 * match otherwise. A payload is only suspicious when it contains real control characters or is not valid UTF-8 (real
-	 * binary data).
+	 * binary data). Fewer than 16 bytes or fewer than four different ones are a bit mask, not a payload.
 	 *
 	 * @param string $payload String content between the quotes.
 	 * @return bool
 	 */
 	private function is_binary_payload( $payload ) {
-		if ( $payload === '' ) {
+		if ( strlen( $payload ) < 16 || strlen( count_chars( $payload, 3 ) ) < 4 ) {
 			return false;
 		}
 
@@ -1331,7 +1955,8 @@ class ScannerEngine {
 
 	/**
 	 * Camouflage patterns from real intrusions (webshell folders 2026-08): folders with a Unix timestamp in the name,
-	 * wp-config.php in plugin or theme folders, and tiny files that only consist of an HTML comment marker.
+	 * wp-config.php in plugin or theme folders (backup plugins ship a template of that name, so there only one with risky
+	 * code counts), and tiny files that only consist of an HTML comment marker.
 	 *
 	 * @param string $content   File content.
 	 * @param string $file_path Absolute path.
@@ -1361,10 +1986,14 @@ class ScannerEngine {
 			);
 		}
 
-		if ( strtolower( basename( $path ) ) === 'wp-config.php' && preg_match( '#/wp-content/(plugins|themes|uploads)/#', $path ) ) {
+		if ( strtolower( basename( $path ) ) === 'wp-config.php' && preg_match( '#/wp-content/(plugins|themes|uploads)/#', $path )
+			&& ( strpos( $path, '/wp-content/uploads/' ) !== false || ! self::is_config_template( $content ) ) ) {
+			/** A page about wp-config.php carries its name too, for example in an installer. */
+			$page = strpos( $path, '/wp-content/uploads/' ) === false && strpos( $content, 'DB_PASSWORD' ) === false && self::is_harmless_page( $content );
+
 			$matches[] = array(
 				'type'        => 'wp_config_in_extension',
-				'severity'    => 'high',
+				'severity'    => $page ? 'low' : 'high',
 				'line'        => 1,
 				'context'     => 'wp-config.php outside the WordPress root',
 				'description' => 'wp-config.php inside a plugin, theme or uploads folder',
@@ -1395,8 +2024,125 @@ class ScannerEngine {
 	}
 
 	/**
+	 * Whether a file contains request data, execution, file writes, includes or a dynamic call.
+	 *
+	 * @param string $content File content.
+	 * @return bool
+	 */
+	private static function has_risky_code( string $content ): bool {
+		return self::found( self::GENERATED_FILE_FORBIDDEN, $content )
+			|| self::found( self::ATTACK_EVIDENCE, $content )
+			|| self::found( self::DYNAMIC_CALL, $content )
+			|| self::found( '/`|\b(include|require|copy|fopen|unlink|call_user_func|array_map|mail|wp_(create|insert|update)_user|set_role)(_once|_array)?\b/i', $content );
+	}
+
+	/**
+	 * Whether the PHP between the markup of a page only computes and prints, decided without comments and markup.
+	 *
+	 * @param string $content File content.
+	 * @return bool
+	 */
+	private static function is_harmless_page( string $content ): bool {
+		if ( strlen( $content ) > self::TOKENIZE_MAX_BYTES ) {
+			return false;
+		}
+		$code = '';
+		foreach ( token_get_all( $content ) as $token ) {
+			if ( ! is_array( $token ) || ! in_array( $token[0], array( T_INLINE_HTML, T_COMMENT, T_DOC_COMMENT, T_OPEN_TAG, T_OPEN_TAG_WITH_ECHO, T_CLOSE_TAG ), true ) ) {
+				$code .= is_array( $token ) ? $token[1] : $token;
+			} elseif ( $token[0] !== T_COMMENT && $token[0] !== T_DOC_COMMENT ) {
+				$code .= ';';
+			}
+		}
+
+		return self::is_harmless_code( $code );
+	}
+
+	/**
+	 * Whether a file is a template of wp-config.php: constants, the table prefix and the line that loads WordPress.
+	 *
+	 * @param string $content File content.
+	 * @return bool
+	 */
+	private static function is_config_template( string $content ): bool {
+		/** ABSPATH of another folder would load a foreign wp-settings.php. */
+		if ( preg_match_all( '/\bdefine\s*\(\s*["\']ABSPATH["\']/i', $content ) !== preg_match_all( '/\bdefine\s*\(\s*(["\'])ABSPATH\1\s*,\s*(?:__DIR__|(?:dirname\s*\(\s*)+__FILE__(?:\s*\))+)\s*\.\s*(["\'])\/\2\s*\)/i', $content ) ) {
+			return false;
+		}
+
+		return self::is_inert_file( (string) preg_replace( '/\b(?:include|require)(?:_once)?\s*\(?\s*ABSPATH\s*\.\s*([\'"])\/?wp-settings\.php\1\s*\)?\s*;/', '0;', $content ) );
+	}
+
+	/**
+	 * Functions a file of pure data may call.
+	 *
+	 * @var array<int, string>
+	 */
+	private const INERT_CALLS = array( 'array', 'defined', 'define', 'dirname', 'basename', 'count', 'chr', 'strtoupper', 'strtolower', '__', 'esc_html__', 'esc_attr__' );
+
+	/**
+	 * Whether a PHP file cannot do anything: it ends itself with its first statement (the log and cache files of security
+	 * and mail plugins), or it only holds comments, assignments, literals and arrays (font metrics, icon maps).
+	 *
+	 * Decided on the tokens of PHP. Every name before a parenthesis must be in INERT_CALLS; a variable or a string before
+	 * one, include, eval, backticks, new, functions, classes, request data and output of variables make the file active. A
+	 * file above TOKENIZE_MAX_BYTES (number tables not counted) is active. Plain text without any tag runs nothing.
+	 *
+	 * @param string $content File content.
+	 * @return bool
+	 */
+	private static function is_inert_file( string $content ): bool {
+		if ( preg_match( '/^(?:\xEF\xBB\xBF)?\s*<\?php\s+(?:exit|di[e])\s*(?:\(\s*(?:\d+|\'[^\']*\')?\s*\))?\s*(?:;|\?>)/i', $content ) === 1
+			|| preg_match( '/^(?:\xEF\xBB\xBF)?\s*<\?php\s+__halt_compiler\s*\(\s*\)\s*;/i', $content ) === 1 ) {
+			return true;
+		}
+		if ( strpos( $content, '<?' ) === false ) {
+			return preg_match( '/<[a-z!\/%]/i', $content ) !== 1;
+		}
+		$content = (string) preg_replace( '/\b\d+=>(?:-?\d+|array\([-\d,]*\)),/', '0,', $content );
+		if ( strlen( $content ) > self::TOKENIZE_MAX_BYTES ) {
+			return false;
+		}
+
+		$allowed  = array( T_OPEN_TAG, T_CLOSE_TAG, T_WHITESPACE, T_COMMENT, T_DOC_COMMENT, T_VARIABLE, T_CONSTANT_ENCAPSED_STRING, T_LNUMBER, T_DNUMBER, T_ARRAY, T_DOUBLE_ARROW, T_RETURN, T_IF, T_ELSE, T_EXIT, T_ISSET, T_EMPTY, T_FILE, T_DIR, T_GLOBAL, T_BOOLEAN_AND, T_BOOLEAN_OR, T_IS_EQUAL, T_IS_NOT_EQUAL, T_IS_IDENTICAL, T_IS_NOT_IDENTICAL, T_CONCAT_EQUAL );
+		$previous = null;
+		foreach ( token_get_all( $content ) as $token ) {
+			$id   = is_array( $token ) ? $token[0] : $token;
+			$text = is_array( $token ) ? $token[1] : $token;
+			if ( in_array( $id, array( T_WHITESPACE, T_COMMENT, T_DOC_COMMENT ), true ) ) {
+				continue;
+			}
+			if ( $id === T_INLINE_HTML ) {
+				if ( trim( $text ) !== '' ) {
+					return false;
+				}
+			} elseif ( $id === T_STRING ) {
+				$previous = array( $id, strtolower( $text ) );
+				continue;
+			} elseif ( $id === '(' ) {
+				$callable = is_array( $previous ) ? ( $previous[0] !== T_STRING || ! in_array( $previous[1], self::INERT_CALLS, true ) ) : in_array( $previous, array( ')', ']', '}', '"' ), true );
+				if ( $callable ) {
+					return false;
+				}
+			} elseif ( is_int( $id ) && ! in_array( $id, $allowed, true ) ) {
+				return false;
+			} elseif ( $id === '`' || $id === '"' || ( $id === T_VARIABLE && preg_match( '/^\$(_[A-Z]+|GLOBALS)$/', $text ) === 1 ) ) {
+				return false;
+			}
+			$previous = in_array( $id, array( T_VARIABLE, T_CONSTANT_ENCAPSED_STRING ), true ) ? array( $id, $text ) : $text;
+		}
+
+		return true;
+	}
+
+	/**
+	 * Checksum of the extension adapter Redux writes into uploads, without the name of the extension.
+	 */
+	private const REDUX_ADAPTER_MD5 = '441dbcbcadd3f8763abcd4d6cf58e216';
+
+	/**
 	 * Recognizes automatically generated PHP files of known plugins in the uploads folder (compiled Twig templates of WPML
-	 * and MailPoet, data stores of Sucuri and Matomo). They are no location hint; signatures still run.
+	 * and MailPoet, data stores of Sucuri and Matomo, compatibility patches of Borlabs Cookie, demo pages of Avada, adapters of Redux). They are no location hint; signatures still run.
 	 *
 	 * Path AND content head must match, and the file must contain none of the calls from GENERATED_FILE_FORBIDDEN. An
 	 * injected shell with a matching file name therefore still stands out.
@@ -1420,6 +2166,28 @@ class ScannerEngine {
 		} elseif ( preg_match( '#/uploads/matomo/config/config\.ini\.php$#i', $p ) ) {
 			$generated = strpos( $content, '; <?php exit; ?> DO NOT REMOVE THIS LINE' ) === 0
 				&& strpos( $content, '<?', 5 ) === false;
+		} elseif ( preg_match( '#/uploads/(sites/\d+/)?borlabs-cookie/\d+/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\.php$#i', $p ) ) {
+			/** Compatibility patch: ends itself unless the plugin has set the constant with its file name. */
+			$generated = preg_match( "/^<\\?php\\s+if \\(defined\\('BORLABS_COOKIE_COMPATIBILITY_PATCH_' \\. strtoupper\\(basename\\(__FILE__\\)\\)\\) !== true\\) \\{\\s+error_log\\(\\s*'[^'\\\\]{0,200}'(?:\\s*\\. __FILE__(?:\\s*\\. '[^'\\\\]{0,200}')?)?\\s*\\);\\s+return null;\\s+\\}/", $content ) === 1;
+
+			/** Such a patch may look at a cookie or a query variable and clear its own storage folder, but never run, load, decode or write anything. */
+			$code = str_replace( 'unlink($fileManager->getStorageFolder()->getPath() . DIRECTORY_SEPARATOR . $file)', '0', (string) preg_replace( '/\$_(GET|COOKIE)\b/', '$x', $content ) );
+
+			/** A callback written out as a closure or a method of the own class names nothing foreign. */
+			$code = (string) preg_replace( '/\b(?:array_map\s*\(\s*|(?:preg_replace_callback|array_filter|usort)\s*\(\s*(?:\'[^\'\\\\]*+(?:\\\\.[^\'\\\\]*+)*+\'|\$\w+)\s*,\s*)(?=(?:static\s+)?(?:function|fn)\s*\(|\[\s*\$this\s*,\s*\'\w+\'\s*\])|\bob_start\s*\(\s*\)|\(\s*(?:int|bool|float|string|array)\s*\)/', '', $code );
+
+			return $generated && $code !== '' && ! self::found( self::GENERATED_FILE_FORBIDDEN, $code ) && ! self::found( self::INDIRECT_CALL, $code ) && ! self::found( self::DYNAMIC_CALL, $code )
+				&& ! self::found( '/`|\b(include|require)(_once)?\b\s*["\'_A-Z@]|\b(copy|fopen|fwrite|fputs|rename|unlink|chmod|mail|wp_mail|array_map|wp_(create|insert|update)_user|wp_set_\w+|wp_remote_\w+|(update|add)_(site_)?option|activate_plugin)\s*\(/', $code );
+		} elseif ( preg_match( '#/uploads/(sites/\d+/)?fusion-builder-avada-pages/\w+\.php$#i', $p ) ) {
+			/** Demo page of Avada: one function that returns an array of literals. Without its strings only the array is left. */
+			$code = (string) preg_replace( "/'[^'\\\\]*+(?:\\\\.[^'\\\\]*+)*+'/s", "''", $content );
+
+			return preg_match( "/^<\\?php\s+(?:\/\/[^\r\n?']*\s+)?if \( ! defined\( '' \) \) \{\s+exit;\s+\}\s+function (fusion_builder_add_\w+_demo)\( \\\$demos \) \{\s+\\\$demos\[''\] = array\b(?:array|true|false|null|[\s'(),\d.=>-])*+;\s+return \\\$demos;\s+\}\s+add_filter\( '', '' \);\s*$/", $code, $demo ) === 1
+				&& preg_match( "/['\\)]\s*\(/", $code ) !== 1
+				&& preg_match( "/add_filter\( 'fusion_builder_get_demo_pages', '" . $demo[1] . "' \);\s*$/", $content ) === 1;
+		} elseif ( preg_match( '#/uploads/(sites/\d+/)?redux/extension_compatibility/ReduxFramework_Extension_(\w+)_extended\.php$#', $p, $redux ) ) {
+			/** Adapter class of the Redux framework: the same file for every extension except for its name. */
+			return md5( str_replace( $redux[2], '', $content ) ) === self::REDUX_ADAPTER_MD5;
 		} else {
 			return false;
 		}

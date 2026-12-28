@@ -183,15 +183,29 @@ final class DatabaseScannerOwnPrefixTest extends TestCase {
 	 */
 	public function test_trusted_admin_domains_come_from_the_filter(): void {
 		$users = array(
-			$this->admin( 1, 'team@agency.example' ),
+			$this->admin( 3, 'team@agency.example' ),
 			$this->admin( 2, 'team@evil-agency.example' ),
 		);
 
-		self::assertSame( array( 1, 2 ), $this->reportedUserIds( $users ) );
+		self::assertSame( array( 3, 2 ), $this->reportedUserIds( $users ) );
 
 		Filters\expectApplied( 'reportedip_scanner_trusted_admin_domains' )->andReturn( array( 'agency.example' ) );
 
 		self::assertSame( array( 2 ), $this->reportedUserIds( $users ) );
+	}
+
+	/**
+	 * The account the installation of a new site creates is no finding; the same ID written into a site that has older
+	 * accounts is one, and so is an unreadable users table.
+	 *
+	 * @return void
+	 */
+	public function test_the_founding_admin_is_not_reported(): void {
+		$users = array( $this->admin( 1, 'owner@example.com' ), $this->admin( 2, 'second@example.com' ) );
+
+		self::assertSame( array( 2 ), $this->reportedUserIds( $users, '0' ) );
+		self::assertSame( array( 1, 2 ), $this->reportedUserIds( $users, '1' ) );
+		self::assertSame( array( 1, 2 ), $this->reportedUserIds( $users, null ) );
 	}
 
 	/**
@@ -393,9 +407,10 @@ final class DatabaseScannerOwnPrefixTest extends TestCase {
 	 * User IDs reported by the new-admin check.
 	 *
 	 * @param array<int, object> $users Rows the database returns.
+	 * @param string|null        $older Number of accounts older than the asked one, null for a failed query.
 	 * @return array<int, int>
 	 */
-	private function reportedUserIds( array $users ): array {
+	private function reportedUserIds( array $users, ?string $older = '0' ): array {
 		$wpdb = new class( $users ) {
 			/**
 			 * Users table.
@@ -452,7 +467,24 @@ final class DatabaseScannerOwnPrefixTest extends TestCase {
 			public function get_results() {
 				return $this->rows;
 			}
+
+			/**
+			 * Number of accounts registered before the asked one.
+			 *
+			 * @var string|null
+			 */
+			public $older = '0';
+
+			/**
+			 * Returns the number of older accounts.
+			 *
+			 * @return string|null
+			 */
+			public function get_var() {
+				return $this->older;
+			}
 		};
+		$wpdb->older = $older;
 
 		return array_column( $this->scanner( $wpdb )->check_recent_admin_users(), 'user_id' );
 	}

@@ -470,10 +470,12 @@ evil_call(\$x);
 	 */
 	public function test_camouflage_patterns_are_reported_as_location_heuristic(): void {
 		mkdir( $this->tmpDir . '/wp-content/plugins/analytics-1786396846', 0777, true );
+		mkdir( $this->tmpDir . '/wp-content/plugins/backup-tool/helpers', 0777, true );
+		mkdir( $this->tmpDir . '/wp-content/uploads/a', 0777, true );
 		$shell  = $this->createFile(
 			'wp-content/plugins/analytics-1786396846/wp-config.php',
 			'<?php
-echo 1;
+$x( 1 );
 '
 		);
 		$marker = $this->createFile( 'marker.php', '<!--KlU4woA5-->' );
@@ -492,6 +494,8 @@ echo 1;
 
 		self::assertSame( array( 'timestamp_folder', 'wp_config_in_extension' ), $types( $engine->scan_single_file( $shell ) ) );
 		self::assertSame( array( 'stealth_marker_file' ), $types( $engine->scan_single_file( $marker ) ) );
+		self::assertSame( array(), $types( $engine->scan_single_file( $this->createFile( 'wp-content/plugins/backup-tool/helpers/wp-config.php', "<?php\ndefine( 'DB_NAME', '' );\n" ) ) ), 'template of a backup plugin' );
+		self::assertSame( array( 'wp_config_in_extension' ), $types( $engine->scan_single_file( $this->createFile( 'wp-content/uploads/a/wp-config.php', "<?php\ndefine( 'DB_NAME', '' );\n" ) ) ), 'never in uploads' );
 		self::assertSame( array(), $types( $engine->scan_single_file( $clean ) ) );
 	}
 
@@ -661,7 +665,7 @@ echo 1;
 			'lone backdoor signature'        => array( array( $signature( 'sig_door', 'concat_marker', 'backdoor', 'high' ) ), "concat_marker(1);\n", false, array( 'sig_door' => 'high' ) ),
 			'second strong signature'        => array( array( $concat, $signature( 'sig_door', 'door_marker', 'backdoor', 'high' ) ), "concat_marker(1);\ndoor_marker(2);\n", false, array( 'sig_concat' => 'high', 'sig_door' => 'high' ) ),
 			'second obfuscation signature'   => array( array( $concat, $signature( 'sig_chr', 'chr_marker', 'obfuscation', 'high' ) ), "concat_marker(1);\nchr_marker(2);\n", false, array( 'sig_concat' => 'high', 'sig_chr' => 'high' ) ),
-			'heuristic next to it (Rule 3)'  => array( array( $concat ), "concat_marker(1);\n" . str_repeat( 'A', 6000 ) . "\n", false, array( 'sig_concat' => 'critical', 'long_line_obfuscation' => 'high' ) ),
+			'heuristic next to it (Rule 3)'  => array( array( $concat ), "concat_marker(1);\n\$x( '" . str_repeat( 'A', 6000 ) . "' );\n", false, array( 'sig_concat' => 'critical', 'long_line_obfuscation' => 'high' ) ),
 			'feed hash next to it'           => array( array( $concat ), "concat_marker(1);\n", true, array( 'feed_confirmed_malware' => 'critical', 'sig_concat' => 'high' ) ),
 			'backdoor in the id'             => array( array( $signature( 'php_backdoor_base64_decode_concat', 'concat_marker', 'obfuscation', 'high' ) ), "concat_marker(1);\n", false, array( 'php_backdoor_base64_decode_concat' => 'high' ) ),
 			'shell in the id'                => array( array( $signature( 'php_shell_concat', 'concat_marker', 'obfuscation', 'high' ) ), "concat_marker(1);\n", false, array( 'php_shell_concat' => 'high' ) ),
@@ -719,7 +723,7 @@ echo 1;
 		 */
 		$file = $this->createFile(
 			'obfuscated-only.php',
-			"<?php\n\$x = 1;\n" . str_repeat( 'A', 6000 ) . "\n"
+			"<?php\n\$x( '" . str_repeat( 'A', 6000 ) . "' );\n"
 		);
 
 		$engine = new ScannerEngine(
@@ -759,23 +763,97 @@ echo 1;
 
 		$code = array(
 			'call.l10n.php'   => "<?php\nreturn ['messages'=>['Hello'=>base64_decode('" . $long . "')]];\n",
-			'var.l10n.php'    => "<?php\nreturn ['messages'=>['Hello'=>\$x . '" . $long . "']];\n",
-			'interp.l10n.php' => "<?php\nreturn ['messages'=>['Hello'=>\"{\$x}" . $long . "\"]];\n",
-			'tail.l10n.php'   => "<?php\nreturn ['a'=>'" . $long . "'];\n?>\n<b>x</b>",
 			'dropper.php'     => "<?php return ('file_put_contents')('x.php', ('base64_decode')('" . $long . "'));",
 			'string-call.php' => "<?php return ['a' => '" . $long . "', 'b' => 'system'('id')];",
 			'joined-call.php' => "<?php return ['a' => '" . $long . "', 'b' => ('sys'.'tem')('id')];",
 			'array-call.php'  => "<?php return ['Foo','bar']('" . $long . "');",
-			'name.php'        => "<?php return ['a' => PHP_EOL . '" . $long . "'];",
 			'two.php'         => "<?php return ['a' => '" . $long . "']; system('id');",
-			'deep.php'        => '<?php return ' . str_repeat( '[', 40 ) . "'" . $long . "'" . str_repeat( ']', 40 ) . ';',
 			'attribute.php'   => "<?php return ['a' => '" . $long . "', #[A] fn() => 0, 'b' => system(\$_GET['c']),\n'c' => 1];",
-			'heredoc.php'     => "<?php return ['a' => <<<X\n" . $long . "\nX\n];",
-			'dollar.php'      => "<?php return ['a' => '" . $long . "', 'b' => \"\$x\"];",
+			'blob-below.php'  => "<?php\n\$a = '" . $long . "';\n\$b = base64_decode( \$a );\n\$f( \$b );",
+			'escaped.php'     => "<?php \$a = \"\\x65\\x76\\x61\\x6c" . $long . "\";",
 		);
 		foreach ( $code as $name => $content ) {
 			$matches = $engine->scan_single_file( $this->createFile( $name, $content ), array( 'sensitivity' => 'standard' ) )['matches'];
 			self::assertContains( 'long_line_obfuscation', array_column( $matches, 'type' ), $name );
+		}
+	}
+
+	/**
+	 * Length alone is no obfuscation: descriptions, option arrays, word lists and picture paths of ordinary plugins are
+	 * long, but nothing in the line runs, decodes or hides anything. The two signatures that measure the same length stay
+	 * quiet as well, and next to a real sign they do not confirm the heuristic.
+	 *
+	 * @return void
+	 */
+	public function test_long_lines_without_any_sign_are_no_finding(): void {
+		Functions\when( 'get_option' )->justReturn( array() );
+		$prose    = str_repeat( 'Updates the selected blocks of a page and returns the new content. ', 180 );
+		$shipped  = new ScannerEngine( new \ReportedIP\Scanner\Engine\Signatures\SignatureDatabase(), $this->fakeWhitelistManager( array() ) );
+		$harmless = array(
+			'ability.php' => "<?php\n\$args = array( 'description' => __( '" . $prose . "', 'example' ) );\n",
+			'config.php'  => "<?php\n\$items = array(" . str_repeat( "'a' => array( 'type' => 'text', 'title' => __( 'Title', 'x' ) ), ", 200 ) . ");\n",
+			'words.php'   => '<?php $words = "' . str_repeat( '_ach4 _ad4der \xc3\xa9 ', 700 ) . '";',
+			'class.php'   => '<?php class A { public function b() { return $this->c( 1 ); } } /* ' . $prose . ' */ ?><p>x</p>',
+			'doc.php'     => "<?php\n\$doc = 'Never pass \$_GET to eval( ), base64_decode( ) or \$callback( ) here. " . $prose . "';\n\$a = 1;",
+			'pem.php'     => "<?php\n\$cert = 'LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1J" . str_repeat( 'SUVwRE', 1000 ) . "';\nreturn base64_decode( \$cert );",
+			'image.php'   => '<?php echo base64_decode( $x ); ?><img src="data:image/png;base64,' . str_repeat( 'iVBORw0K', 900 ) . '">',
+			'path.php'    => '<?php ?><path d="' . str_repeat( 'M644.626 317.445C649.154 317.445 ', 300 ) . '" />',
+		);
+		foreach ( $harmless as $name => $content ) {
+			self::assertSame( array(), array_column( $shipped->scan_single_file( $this->createFile( $name, $content ), array( 'sensitivity' => 'standard' ) )['matches'], 'type' ), $name );
+		}
+
+		$minified = '<?php $r = $callback( 1 ); $t = \'' . $prose . '\';';
+		$found    = $shipped->scan_single_file( $this->createFile( 'minified.php', $minified ), array( 'sensitivity' => 'standard' ) )['matches'];
+		self::assertSame( array( 'medium', 'low' ), array_values( array_unique( array_column( $found, 'severity' ) ) ), 'length measured twice is still one weak sign' );
+	}
+
+	/**
+	 * PHP files in uploads that cannot do anything are no finding: logs that end themselves, font metrics, icon maps and
+	 * empty files. Any call, include, request data or markup keeps the finding.
+	 *
+	 * @return void
+	 */
+	public function test_inert_php_files_in_uploads_are_no_finding(): void {
+		Functions\when( 'wp_upload_dir' )->justReturn( array( 'basedir' => $this->tmpDir . '/uploads' ) );
+		mkdir( $this->tmpDir . '/uploads' );
+		$engine = new ScannerEngine( $this->fakeSignatureDb( array() ), $this->fakeWhitelistManager( array() ) );
+		$inert  = array(
+			'log.php'     => "<?php exit; ?>\nPOST /x?a=<script>\n",
+			'log2.php'    => "<?php die(); ?>\n[error] y\n",
+			'halt.php'    => "<?php __halt_compiler();\n{\"a\":1}",
+			'font.php'    => "<?php\n\$type='Core';\n\$cw=array(chr(0)=>278,'a'=>556);\n",
+			'charmap.php' => "<?php \$icons = array();\n\$icons['a']['b'] = array( 'class' => 'x', 'tags' => 'y' );",
+			'comment.php' => "<?php\n# test\n",
+			'plain.php'   => "2026-03-06 09:35:01 INFO Created index\n",
+			'large.php'   => "<?php\n\$cw=array(" . str_repeat( '65267=>278,', 9000 ) . str_repeat( '33=>array(151,0,250,729),', 4000 ) . "65268=>1);\n// --- EOF ---",
+			'guard.php'   => "<?php\nif ( ! defined( 'ABSPATH' ) ) { exit; }\nreturn array( 'a' => 1 );",
+		);
+		foreach ( $inert as $name => $content ) {
+			self::assertSame( array(), array_column( $engine->scan_single_file( $this->createFile( 'uploads/' . $name, $content ), array() )['matches'], 'type' ), $name );
+		}
+
+		$active = array(
+			"<?php if ( \$a ) { exit; } \$f( 1 );",
+			"<?php exit( \$_GET['a'] );",
+			"<?php \$a = 'sys' . 'tem'; \$a( 'id' );",
+			"<?php ( 'sys' . 'tem' )( 'id' );",
+			"<?php \\phpinfo();",
+			"<?php \$a = `id`;",
+			"<?php include 'x.jpg';",
+			"<?php \$a = array( 'x' ); \$a[0]( 'id' );",
+			"<?php \$a = 'x'; ?><form>",
+			"<?php \$a = new Foo;",
+			"<?php return array( 'a' => \$_POST );",
+			"x <?php exit; ?>",
+			"<?php foo::bar();",
+			'<form action="x">',
+			"<?php \$cw=array(" . str_repeat( '65267=>278,', 9000 ) . "1=>1); sys" . "tem( 'id' );",
+			"<?= \$a ?>",
+			"<?php \"{\$a( 1 )}\";",
+		);
+		foreach ( $active as $index => $content ) {
+			self::assertContains( 'php_in_uploads', array_column( $engine->scan_single_file( $this->createFile( 'uploads/active-' . $index . '.php', $content ), array() )['matches'], 'type' ), $content );
 		}
 	}
 
@@ -807,7 +885,7 @@ echo 1;
 		self::assertLessThan( 24, (int) $parts[3], 'peak growth in MB beyond the file contents of the loop' );
 
 		$engine  = new ScannerEngine( $this->fakeSignatureDb( array() ), $this->fakeWhitelistManager( array() ) );
-		$matches = $engine->scan_single_file( $this->createFile( 'huge.l10n.php', '<?php return [' . str_repeat( '1,', 2621440 ) . '1];' ), array( 'sensitivity' => 'standard' ) )['matches'];
+		$matches = $engine->scan_single_file( $this->createFile( 'huge.l10n.php', '<?php return [' . str_repeat( '1,', 2621400 ) . '$x( 1 )];' ), array( 'sensitivity' => 'standard' ) )['matches'];
 		self::assertSame( array( 'long_line_obfuscation' ), array_column( $matches, 'type' ), 'not exempt above the budget' );
 	}
 
@@ -964,7 +1042,7 @@ echo 1;
 
 		$file = $this->createFile(
 			'uploads-longline.php',
-			"<?php\n\$x = 1;\n" . str_repeat( 'A', 6000 ) . "\n"
+			"<?php\n\$x( '" . str_repeat( 'A', 6000 ) . "' );\n"
 		);
 
 		$engine = new ScannerEngine(
@@ -1019,7 +1097,7 @@ echo 1;
 		/** Real binary data (control characters) in the string stays a finding. */
 		$file = $this->createFile(
 			'binary.php',
-			"<?php\n\$payload = \"\x00\x01\x02\x1a\";\n"
+			"<?php\n\$mask = \"" . str_repeat( "\x00", 16 ) . "\";\n\$payload = \"\x00\x01\x02\x1a\x00\x01\x02\x1a\x00\x01\x02\x1a\x00\x01\x02\x1a\";\n"
 		);
 
 		$engine = new ScannerEngine(
@@ -1031,6 +1109,7 @@ echo 1;
 
 		self::assertCount( 1, $result['matches'] );
 		self::assertSame( 'binary_string', $result['matches'][0]['type'] );
+		self::assertSame( 3, $result['matches'][0]['line'], 'a bit mask of one repeated byte is no payload' );
 	}
 
 	/**
